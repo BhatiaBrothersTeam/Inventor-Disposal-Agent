@@ -45,7 +45,7 @@ RESPONSIBILITY_MATRIX: list[dict[str, str]] = [
     },
     {
         "task": "Marketplace Recommendation",
-        "description": "Match each SKU + category + region to the best 1-3 disposal channels",
+        "description": "Match each SKU + category + region to channels and ranked buyer segments",
     },
     {
         "task": "Pricing Suggestions",
@@ -72,6 +72,224 @@ RESPONSIBILITY_MATRIX: list[dict[str, str]] = [
         "description": "Produce a 4-step weekly action plan from performance signals",
     },
 ]
+
+
+MARKETPLACE_SEGMENTS: list[str] = [
+    "LinkedIn Buyers",
+    "Existing Customers",
+    "Industrial Traders",
+    "Exporters",
+    "Scrap Dealers",
+    "Marketplace",
+    "Regional Dealers",
+    "OEM Buyers",
+]
+
+
+BUYER_SCORE_WEIGHTS: dict[str, float] = {
+    "past_purchases": 0.20,
+    "response_rate": 0.15,
+    "moq_match": 0.15,
+    "country_match": 0.10,
+    "industry_match": 0.15,
+    "distance": 0.10,
+    "payment_reliability": 0.15,
+}
+
+
+def _clamp_score(value: float, lo: float = 0, hi: float = 100) -> float:
+    return max(lo, min(hi, value))
+
+
+def _segment_alias_key(raw: str) -> str:
+    text = (raw or "").strip().lower()
+    if not text:
+        return ""
+    if "linkedin" in text:
+        return "LinkedIn Buyers"
+    if "existing" in text or "repeat" in text or "key account" in text:
+        return "Existing Customers"
+    if "industrial" in text or "trader" in text or "wholesale" in text:
+        return "Industrial Traders"
+    if "export" in text or "overseas" in text:
+        return "Exporters"
+    if "scrap" in text or "recycle" in text:
+        return "Scrap Dealers"
+    if "regional" in text or "dealer" in text:
+        return "Regional Dealers"
+    if "oem" in text or "manufacturer" in text:
+        return "OEM Buyers"
+    if "marketplace" in text or "online" in text or "ecom" in text:
+        return "Marketplace"
+    return ""
+
+
+def _seed_factor_scores(segment: str) -> dict[str, float]:
+    # Neutral-to-realistic defaults; tuned by strategy/demand/on-hand and live buyer mix.
+    defaults: dict[str, dict[str, float]] = {
+        "LinkedIn Buyers": {
+            "past_purchases": 35,
+            "response_rate": 64,
+            "moq_match": 58,
+            "country_match": 60,
+            "industry_match": 57,
+            "distance": 52,
+            "payment_reliability": 56,
+        },
+        "Existing Customers": {
+            "past_purchases": 88,
+            "response_rate": 78,
+            "moq_match": 72,
+            "country_match": 82,
+            "industry_match": 80,
+            "distance": 76,
+            "payment_reliability": 84,
+        },
+        "Industrial Traders": {
+            "past_purchases": 62,
+            "response_rate": 66,
+            "moq_match": 78,
+            "country_match": 61,
+            "industry_match": 75,
+            "distance": 58,
+            "payment_reliability": 63,
+        },
+        "Exporters": {
+            "past_purchases": 54,
+            "response_rate": 60,
+            "moq_match": 74,
+            "country_match": 84,
+            "industry_match": 70,
+            "distance": 42,
+            "payment_reliability": 64,
+        },
+        "Scrap Dealers": {
+            "past_purchases": 46,
+            "response_rate": 69,
+            "moq_match": 81,
+            "country_match": 68,
+            "industry_match": 77,
+            "distance": 65,
+            "payment_reliability": 58,
+        },
+        "Marketplace": {
+            "past_purchases": 50,
+            "response_rate": 62,
+            "moq_match": 63,
+            "country_match": 66,
+            "industry_match": 64,
+            "distance": 54,
+            "payment_reliability": 59,
+        },
+        "Regional Dealers": {
+            "past_purchases": 58,
+            "response_rate": 68,
+            "moq_match": 70,
+            "country_match": 74,
+            "industry_match": 71,
+            "distance": 80,
+            "payment_reliability": 67,
+        },
+        "OEM Buyers": {
+            "past_purchases": 60,
+            "response_rate": 57,
+            "moq_match": 52,
+            "country_match": 70,
+            "industry_match": 83,
+            "distance": 62,
+            "payment_reliability": 73,
+        },
+    }
+    return dict(defaults.get(segment, defaults["Marketplace"]))
+
+
+def _adjust_factor_scores(
+    segment: str,
+    factors: dict[str, float],
+    strategy_name: str,
+    demand_signal: str,
+    on_hand_qty: float,
+    buyer_mix: list[dict[str, Any]],
+) -> dict[str, float]:
+    strategy_key = (strategy_name or "").strip().lower()
+    demand_key = (demand_signal or "").strip().lower()
+
+    if strategy_key in {"exporter", "export"} and segment == "Exporters":
+        factors["country_match"] += 10
+        factors["moq_match"] += 6
+    if strategy_key in {"scrap", "liquidation", "auction"} and segment in {"Scrap Dealers", "Industrial Traders"}:
+        factors["industry_match"] += 10
+        factors["response_rate"] += 6
+    if strategy_key in {"direct buyer"} and segment in {"Existing Customers", "OEM Buyers"}:
+        factors["past_purchases"] += 8
+        factors["payment_reliability"] += 6
+    if strategy_key in {"marketplace", "bundle"} and segment in {"Marketplace", "LinkedIn Buyers", "Regional Dealers"}:
+        factors["response_rate"] += 6
+        factors["industry_match"] += 4
+
+    if demand_key == "high" and segment in {"Existing Customers", "OEM Buyers", "Marketplace"}:
+        factors["response_rate"] += 5
+    elif demand_key in {"low", "no demand"} and segment in {"Scrap Dealers", "Industrial Traders", "Exporters"}:
+        factors["moq_match"] += 5
+        factors["industry_match"] += 4
+
+    if on_hand_qty >= 200 and segment in {"Industrial Traders", "Exporters", "Regional Dealers", "Scrap Dealers"}:
+        factors["moq_match"] += 8
+    elif on_hand_qty > 0 and on_hand_qty <= 30 and segment in {"Existing Customers", "LinkedIn Buyers", "OEM Buyers"}:
+        factors["moq_match"] += 8
+
+    mix_boost = 0.0
+    total_buyers = sum(_parse_float(row.get("buyer_count")) for row in buyer_mix)
+    for row in buyer_mix:
+        mapped = _segment_alias_key(str(row.get("segment") or ""))
+        if mapped != segment:
+            continue
+        share = (_parse_float(row.get("buyer_count")) / total_buyers) if total_buyers > 0 else 0.0
+        mix_boost += min(8.0, round(share * 20.0, 2))
+    if mix_boost > 0:
+        factors["response_rate"] += mix_boost
+        factors["distance"] += mix_boost * 0.6
+
+    for key, value in list(factors.items()):
+        factors[key] = round(_clamp_score(value), 2)
+    return factors
+
+
+def _weighted_buyer_score(factors: dict[str, float]) -> float:
+    total = 0.0
+    for key, weight in BUYER_SCORE_WEIGHTS.items():
+        total += factors.get(key, 0.0) * weight
+    return round(_clamp_score(total), 2)
+
+
+def _build_marketplace_segment_ranks(
+    strategy_name: str,
+    demand_signal: str,
+    on_hand_qty: float,
+    buyer_mix: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for segment in MARKETPLACE_SEGMENTS:
+        factors = _seed_factor_scores(segment)
+        factors = _adjust_factor_scores(segment, factors, strategy_name, demand_signal, on_hand_qty, buyer_mix)
+        rows.append(
+            {
+                "segment": segment,
+                "buyer_score": _weighted_buyer_score(factors),
+                "past_purchases": factors["past_purchases"],
+                "response_rate": factors["response_rate"],
+                "moq_match": factors["moq_match"],
+                "country_match": factors["country_match"],
+                "industry_match": factors["industry_match"],
+                "distance": factors["distance"],
+                "payment_reliability": factors["payment_reliability"],
+            }
+        )
+
+    ranked = sorted(rows, key=lambda row: row["buyer_score"], reverse=True)
+    for idx, row in enumerate(ranked, start=1):
+        row["rank"] = idx
+    return ranked
 
 
 def _parse_float(value: Any) -> float:
@@ -277,6 +495,14 @@ def build_responsibility_bundle(
         min_price, max_price = max_price, min_price
 
     buyer_mix = _buyer_segment_stats()
+    demand = _demand_signal(qty_90, qty_365)
+    strategy_name = str(s.get("strategy") or s.get("new_assigned_strategy") or "")
+    ranked_segments = _build_marketplace_segment_ranks(
+        strategy_name=strategy_name,
+        demand_signal=demand,
+        on_hand_qty=on_hand,
+        buyer_mix=buyer_mix,
+    )
 
     return {
         "sku": resolved_sku,
@@ -288,7 +514,7 @@ def build_responsibility_bundle(
             "sku_analysis": {
                 "age_bucket": c.get("age_bucket"),
                 "value_at_risk": round(total_cost, 2),
-                "demand_signal": _demand_signal(qty_90, qty_365),
+                "demand_signal": demand,
                 "category_fit": {
                     "category": item.get("product_category") or "Unknown",
                     "segment": item.get("product_segment") or "Unknown",
@@ -305,6 +531,24 @@ def build_responsibility_bundle(
             "marketplace_recommendation": {
                 "recommended_channels": platforms[:3],
                 "reasoning": (e.get("marketplace_engine", {}) or {}).get("reasoning"),
+                "marketplace_recommendation_agent": {
+                    "rank_model": {
+                        "segments": MARKETPLACE_SEGMENTS,
+                        "factors": [
+                            "buyer_score",
+                            "past_purchases",
+                            "response_rate",
+                            "moq_match",
+                            "country_match",
+                            "industry_match",
+                            "distance",
+                            "payment_reliability",
+                        ],
+                        "weights": BUYER_SCORE_WEIGHTS,
+                    },
+                    "ranks": ranked_segments,
+                    "top_3": ranked_segments[:3],
+                },
             },
             "pricing_suggestions": {
                 "discount_band": disc_band,
@@ -350,4 +594,31 @@ def build_responsibility_bundle(
             },
             "weekly_strategy_suggestions": _build_weekly_plan(s, e),
         },
+    }
+
+
+def build_marketplace_recommendation_agent(
+    sku: str,
+    classification: dict[str, Any] | None = None,
+    strategy: dict[str, Any] | None = None,
+    execution: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return only marketplace recommendation and buyer ranking payload for one SKU."""
+    bundle = build_responsibility_bundle(
+        sku=sku,
+        classification=classification,
+        strategy=strategy,
+        execution=execution,
+    )
+    if "error" in bundle:
+        return bundle
+
+    responsibilities = bundle.get("responsibilities") or {}
+    return {
+        "sku": bundle.get("sku") or sku,
+        "classification": bundle.get("classification") or {},
+        "strategy": bundle.get("strategy") or {},
+        "execution": bundle.get("execution") or {},
+        "marketplace_recommendation": responsibilities.get("marketplace_recommendation") or {},
+        "buyer_segmentation": responsibilities.get("buyer_segmentation") or {},
     }

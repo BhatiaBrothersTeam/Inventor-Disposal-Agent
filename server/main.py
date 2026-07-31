@@ -29,13 +29,13 @@ try:
     from agents.classification import classify_inventory_record, classify_sku
     from agents.strategy import generate_strategy, run_weekly_strategy
     from agents.execution import generate_execution_plan, run_execution_batch
-    from agents.responsibilities import build_responsibility_bundle
+    from agents.responsibilities import build_marketplace_recommendation_agent, build_responsibility_bundle
 except ModuleNotFoundError:
     from server.agents.orchestrator import run_orchestrator
     from server.agents.classification import classify_inventory_record, classify_sku
     from server.agents.strategy import generate_strategy, run_weekly_strategy
     from server.agents.execution import generate_execution_plan, run_execution_batch
-    from server.agents.responsibilities import build_responsibility_bundle
+    from server.agents.responsibilities import build_marketplace_recommendation_agent, build_responsibility_bundle
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 logger = logging.getLogger(__name__)
@@ -920,6 +920,24 @@ def responsibilities(body: ResponsibilityRequest, authorization: Optional[str] =
         raise HTTPException(status_code=400, detail="sku is required")
     try:
         result = build_responsibility_bundle(body.sku)
+        if "error" in result:
+            return {
+                "error": result["error"],
+                "suggestions": result.get("suggestions", []),
+                "sku": body.sku,
+            }
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/marketplace-recommendation")
+def marketplace_recommendation(body: ResponsibilityRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    _require_permission(authorization, "ai_assistant", "view")
+    if not body.sku.strip():
+        raise HTTPException(status_code=400, detail="sku is required")
+    try:
+        result = build_marketplace_recommendation_agent(body.sku)
         if "error" in result:
             return {
                 "error": result["error"],

@@ -507,6 +507,21 @@ export const generateResponsibilities = async (sku) => {
   }
 };
 
+export const generateMarketplaceRecommendation = async (sku) => {
+  try {
+    const res = await fetch(`${API_URL}/marketplace-recommendation`, {
+      method: 'POST',
+      headers: withAuthHeaders(getStoredToken()),
+      body: JSON.stringify({ sku }),
+    });
+    if (!res.ok) throw new Error('Marketplace recommendation generation failed');
+    return await res.json();
+  } catch (e) {
+    console.error('Error generating marketplace recommendation:', e);
+    return { error: e.message };
+  }
+};
+
 export const fetchNotifications = async () => {
   try {
     const res = await fetch(`${API_URL}/notifications`, {
