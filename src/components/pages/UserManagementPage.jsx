@@ -1,0 +1,455 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { Edit, Eye, PlusCircle, Save, UserCog } from 'lucide-react';
+import { createUser, fetchUserPassword, fetchUsers, updateUser } from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
+import './Inventory.css';
+
+const MODULES = [
+  { key: 'dashboard', label: 'Dashboard' },
+  { key: 'inventory', label: 'Inventory' },
+  { key: 'suppliers', label: 'Suppliers' },
+  { key: 'customers', label: 'Customers' },
+  { key: 'leads', label: 'Leads' },
+  { key: 'sales', label: 'Sales' },
+  { key: 'reports', label: 'Reports' },
+  { key: 'data_insights', label: 'Data Insights' },
+  { key: 'ai_assistant', label: 'AI Assistant' },
+  { key: 'classification_agent', label: 'Classification Agent' },
+  { key: 'strategy_agent', label: 'Strategy Agent' },
+  { key: 'execution_agent', label: 'Execution Agent' },
+  { key: 'notifications', label: 'Notifications' },
+  { key: 'settings', label: 'Settings' },
+  { key: 'user_management', label: 'User Management' },
+  { key: 'search', label: 'Search' },
+  { key: 'profile', label: 'Profile' },
+];
+
+const ACTIONS = [
+  { key: 'can_view', label: 'View' },
+  { key: 'can_add', label: 'Add' },
+  { key: 'can_edit', label: 'Edit' },
+  { key: 'can_delete', label: 'Delete' },
+  { key: 'can_export', label: 'Export' },
+  { key: 'can_approve', label: 'Approve' },
+];
+
+const ROLE_OPTIONS = ['admin', 'manager', 'operator', 'viewer'];
+
+const blankPermissionRows = () =>
+  MODULES.map((module) => ({
+    module_name: module.key,
+    can_view: false,
+    can_add: false,
+    can_edit: false,
+    can_delete: false,
+    can_export: false,
+    can_approve: false,
+  }));
+
+const emptyForm = {
+  id: null,
+  name: '',
+  phone: '',
+  email: '',
+  designation: '',
+  role: 'operator',
+  password: '',
+  confirmPassword: '',
+  is_active: true,
+  permissions: blankPermissionRows(),
+};
+
+const UserManagementPage = () => {
+  const { hasFeature } = useAuth();
+  const [users, setUsers] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [formError, setFormError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
+  const [form, setForm] = useState(emptyForm);
+  const [passwordViewLoadingId, setPasswordViewLoadingId] = useState(null);
+  const [passwordPreview, setPasswordPreview] = useState(null);
+
+  const canAddUsers = hasFeature('user_management.add');
+  const canEditUsers = hasFeature('user_management.edit');
+  const canViewPasswords = hasFeature('user_management.view');
+
+  const loadUsers = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const res = await fetchUsers();
+      setUsers(res.users || []);
+    } catch (e) {
+      setError(e.message || 'Failed to load users');
+      setUsers([]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadUsers();
+  }, []);
+
+  const resetForm = () => {
+    setForm(emptyForm);
+    setFormError('');
+  };
+
+  const openCreate = () => {
+    resetForm();
+    setFormOpen(true);
+  };
+
+  const openEdit = (user) => {
+    const permissionByModule = new Map((user.permission_rows || []).map((p) => [p.module_name, p]));
+    setForm({
+      id: user.id,
+      name: user.name || '',
+      phone: user.phone || '',
+      email: user.email || '',
+      designation: user.designation || '',
+      role: user.role || 'operator',
+      password: '',
+      confirmPassword: '',
+      is_active: Boolean(user.is_active),
+      permissions: MODULES.map((module) => {
+        const existing =
+          permissionByModule.get(module.key) ||
+          (module.key === 'leads' ? permissionByModule.get('purchases') : null) ||
+          {};
+        return {
+          module_name: module.key,
+          can_view: Boolean(existing.can_view),
+          can_add: Boolean(existing.can_add),
+          can_edit: Boolean(existing.can_edit),
+          can_delete: Boolean(existing.can_delete),
+          can_export: Boolean(existing.can_export),
+          can_approve: Boolean(existing.can_approve),
+        };
+      }),
+    });
+    setFormError('');
+    setFormOpen(true);
+  };
+
+  const setPermission = (moduleName, actionKey, value) => {
+    setForm((prev) => ({
+      ...prev,
+      permissions: prev.permissions.map((permissionRow) =>
+        permissionRow.module_name === moduleName
+          ? { ...permissionRow, [actionKey]: value }
+          : permissionRow,
+      ),
+    }));
+  };
+
+  const hasAnyPermission = useMemo(
+    () => form.permissions.some((p) => ACTIONS.some((a) => p[a.key])),
+    [form.permissions],
+  );
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    setFormError('');
+
+    if (!form.name.trim() || !form.phone.trim() || !form.email.trim() || !form.designation.trim()) {
+      setFormError('Please fill all required fields.');
+      return;
+    }
+
+    if (!form.id && form.password.length < 8) {
+      setFormError('Password must be at least 8 characters.');
+      return;
+    }
+
+    if ((form.password || form.confirmPassword) && form.password !== form.confirmPassword) {
+      setFormError('Password and confirm password do not match.');
+      return;
+    }
+
+    if (!hasAnyPermission) {
+      setFormError('Assign at least one module permission.');
+      return;
+    }
+
+    const payload = {
+      name: form.name.trim(),
+      phone: form.phone.trim(),
+      email: form.email.trim().toLowerCase(),
+      designation: form.designation.trim(),
+      role: form.role,
+      is_active: Boolean(form.is_active),
+      permissions: form.permissions,
+    };
+
+    if (form.password) {
+      payload.password = form.password;
+    }
+
+    setSaving(true);
+    try {
+      if (form.id) {
+        await updateUser(form.id, payload);
+      } else {
+        await createUser({ ...payload, password: form.password });
+      }
+      await loadUsers();
+      setFormOpen(false);
+      resetForm();
+    } catch (e) {
+      setFormError(e.message || 'Unable to save user');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleViewPassword = async (user) => {
+    setPasswordViewLoadingId(user.id);
+    try {
+      const result = await fetchUserPassword(user.id);
+      setPasswordPreview({
+        userId: result.user_id,
+        email: result.email,
+        password: result.password,
+        passwordType: result.password_type,
+      });
+    } catch (e) {
+      setError(e.message || 'Unable to load password');
+    } finally {
+      setPasswordViewLoadingId(null);
+    }
+  };
+
+  return (
+    <div className="inventory-container">
+      <div className="inventory-header" style={{ alignItems: 'flex-start' }}>
+        <div>
+          <h1 className="inventory-title">User Management</h1>
+          <p className="inventory-subtitle">Create users and assign module-wise access permissions.</p>
+        </div>
+        {canAddUsers && (
+          <button className="primary-btn" onClick={openCreate}>
+            <PlusCircle size={18} />
+            <span>Add User</span>
+          </button>
+        )}
+      </div>
+
+      {error && <p style={{ color: '#dc2626', marginBottom: 12 }}>{error}</p>}
+
+      <div className="inventory-card">
+        <div className="table-responsive">
+          <table className="inventory-table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Phone</th>
+                <th>Email</th>
+                <th>Designation</th>
+                <th>Status</th>
+                <th>Permissions</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                <tr>
+                  <td colSpan="7" className="text-center py-8">Loading users...</td>
+                </tr>
+              ) : users.length === 0 ? (
+                <tr>
+                  <td colSpan="7" className="text-center py-8">No users found.</td>
+                </tr>
+              ) : (
+                users.map((user) => (
+                  <tr key={user.id}>
+                    <td>{user.name}</td>
+                    <td>{user.phone || '—'}</td>
+                    <td>{user.email}</td>
+                    <td>{user.designation}</td>
+                    <td>
+                      <span className={`badge status-${user.is_active ? 'active' : 'inactive'}`}>
+                        {user.is_active ? 'Active' : 'Inactive'}
+                      </span>
+                    </td>
+                    <td>{(user.permissions || []).length}</td>
+                    <td>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        {canEditUsers && (
+                          <button className="action-btn edit" onClick={() => openEdit(user)} title="Edit user">
+                            <Edit size={16} />
+                          </button>
+                        )}
+                        {canViewPasswords && (
+                          <button
+                            className="action-btn"
+                            onClick={() => handleViewPassword(user)}
+                            title="View password"
+                            disabled={passwordViewLoadingId === user.id}
+                          >
+                            <Eye size={16} />
+                          </button>
+                        )}
+                        {!canEditUsers && !canViewPasswords && <span style={{ color: 'var(--text-muted)' }}>—</span>}
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {passwordPreview && (
+        <div className="inventory-card" style={{ marginTop: 16 }}>
+          <h2 style={{ marginTop: 0, fontSize: '1.1rem' }}>Password Details</h2>
+          <p style={{ marginBottom: 8 }}>
+            User: <strong>{passwordPreview.email}</strong>
+          </p>
+          <p style={{ marginBottom: 8, color: '#991b1b' }}>
+            Stored credential type: {passwordPreview.passwordType}
+          </p>
+          <div
+            style={{
+              background: '#0f172a',
+              color: '#e2e8f0',
+              padding: 10,
+              borderRadius: 8,
+              wordBreak: 'break-all',
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, Liberation Mono, monospace',
+              fontSize: 13,
+            }}
+          >
+            {passwordPreview.password || 'Not available'}
+          </div>
+          <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              className="secondary-btn"
+              onClick={() => navigator.clipboard?.writeText(passwordPreview.password || '')}
+            >
+              Copy Value
+            </button>
+            <button type="button" className="secondary-btn" onClick={() => setPasswordPreview(null)}>
+              Close
+            </button>
+          </div>
+        </div>
+      )}
+
+      {formOpen && (
+        <div className="inventory-card" style={{ marginTop: 16 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16 }}>
+            <UserCog size={20} />
+            <h2 style={{ margin: 0, fontSize: '1.1rem' }}>{form.id ? 'Edit User' : 'Add User'}</h2>
+          </div>
+
+          <form onSubmit={handleSubmit}>
+            <div className="add-form-grid">
+              <div className="add-form-group">
+                <label className="add-form-label">Full Name *</label>
+                <input className="add-form-input" value={form.name} onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))} />
+              </div>
+              <div className="add-form-group">
+                <label className="add-form-label">Phone Number *</label>
+                <input className="add-form-input" value={form.phone} onChange={(e) => setForm((prev) => ({ ...prev, phone: e.target.value }))} />
+              </div>
+              <div className="add-form-group">
+                <label className="add-form-label">Email ID *</label>
+                <input type="email" className="add-form-input" value={form.email} onChange={(e) => setForm((prev) => ({ ...prev, email: e.target.value }))} />
+              </div>
+              <div className="add-form-group">
+                <label className="add-form-label">Designation *</label>
+                <input className="add-form-input" value={form.designation} onChange={(e) => setForm((prev) => ({ ...prev, designation: e.target.value }))} />
+              </div>
+              <div className="add-form-group">
+                <label className="add-form-label">Role *</label>
+                <select
+                  className="add-form-input"
+                  value={form.role}
+                  onChange={(e) => setForm((prev) => ({ ...prev, role: e.target.value }))}
+                >
+                  {ROLE_OPTIONS.map((role) => (
+                    <option key={role} value={role}>{role}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="add-form-group">
+                <label className="add-form-label">Password {form.id ? '(optional)' : '*'}</label>
+                <input type="password" className="add-form-input" value={form.password} onChange={(e) => setForm((prev) => ({ ...prev, password: e.target.value }))} />
+              </div>
+              <div className="add-form-group">
+                <label className="add-form-label">Confirm Password {form.id ? '(optional)' : '*'}</label>
+                <input type="password" className="add-form-input" value={form.confirmPassword} onChange={(e) => setForm((prev) => ({ ...prev, confirmPassword: e.target.value }))} />
+              </div>
+            </div>
+
+            {form.id && (
+              <div style={{ marginBottom: 16 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <input
+                    type="checkbox"
+                    checked={form.is_active}
+                    onChange={(e) => setForm((prev) => ({ ...prev, is_active: e.target.checked }))}
+                  />
+                  Active user
+                </label>
+              </div>
+            )}
+
+            <h3 style={{ marginBottom: 10 }}>Module Permissions</h3>
+            <div style={{ overflowX: 'auto', border: '1px solid var(--border-color)', borderRadius: 8, marginBottom: 16 }}>
+              <table className="inventory-table" style={{ minWidth: 760 }}>
+                <thead>
+                  <tr>
+                    <th>Module</th>
+                    {ACTIONS.map((action) => (
+                      <th key={action.key}>{action.label}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {MODULES.map((module) => {
+                    const row = form.permissions.find((p) => p.module_name === module.key) || {};
+                    return (
+                      <tr key={module.key}>
+                        <td>{module.label}</td>
+                        {ACTIONS.map((action) => (
+                          <td key={action.key}>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(row[action.key])}
+                              onChange={(e) => setPermission(module.key, action.key, e.target.checked)}
+                            />
+                          </td>
+                        ))}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {formError && <p style={{ color: '#dc2626', marginBottom: 12 }}>{formError}</p>}
+
+            <div className="add-form-actions">
+              <button type="button" className="secondary-btn" onClick={() => setFormOpen(false)}>
+                Cancel
+              </button>
+              <button type="submit" className="primary-btn" disabled={saving}>
+                <Save size={16} />
+                {saving ? 'Saving...' : form.id ? 'Update User' : 'Create User'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default UserManagementPage;

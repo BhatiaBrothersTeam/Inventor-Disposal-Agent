@@ -1,0 +1,11 @@
+{
+  "name": "inventory-backend-fastapi",
+  "version": "1.0.0",
+  "description": "FastAPI backend for Inventory Dashboard",
+  "main": "main.py",
+  "scripts": {
+    "start": ".venv\\Scripts\\python -m uvicorn main:app --host 127.0.0.1 --port 8000",
+    "dev": ".venv\\Scripts\\python -m uvicorn main:app --reload --host 127.0.0.1 --port 8000"
+  },
+  "dependencies": {}
+}

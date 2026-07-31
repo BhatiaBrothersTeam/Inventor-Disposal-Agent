@@ -1,0 +1,102 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { fetchCurrentUser, loginUser } from '../services/api';
+import { hasFeatureAccess } from '../auth/permissions';
+
+const AuthContext = createContext(null);
+
+const TOKEN_KEY = 'inventory.auth.token';
+const USER_KEY = 'inventory.auth.user';
+
+const loadStoredAuth = () => {
+  try {
+    const token = localStorage.getItem(TOKEN_KEY);
+    const rawUser = localStorage.getItem(USER_KEY);
+    const user = rawUser ? JSON.parse(rawUser) : null;
+    if (!token || !user) {
+      return { token: null, user: null };
+    }
+    return { token, user };
+  } catch {
+    return { token: null, user: null };
+  }
+};
+
+export const AuthProvider = ({ children }) => {
+  const stored = loadStoredAuth();
+  const [user, setUser] = useState(stored.user);
+  const [token, setToken] = useState(stored.token);
+  const [isLoading, setIsLoading] = useState(true);
+
+  const clearAuth = useCallback(() => {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(USER_KEY);
+    setUser(null);
+    setToken(null);
+  }, []);
+
+  const persistAuth = useCallback((nextToken, nextUser) => {
+    localStorage.setItem(TOKEN_KEY, nextToken);
+    localStorage.setItem(USER_KEY, JSON.stringify(nextUser));
+    setToken(nextToken);
+    setUser(nextUser);
+  }, []);
+
+  useEffect(() => {
+    const bootstrap = async () => {
+      if (!stored.token) {
+        setIsLoading(false);
+        return;
+      }
+
+      try {
+        const me = await fetchCurrentUser(stored.token);
+        if (!me?.user) {
+          clearAuth();
+        } else {
+          persistAuth(stored.token, me.user);
+        }
+      } catch {
+        clearAuth();
+      } finally {
+        setIsLoading(false);
+      }
+    };
+
+    bootstrap();
+  }, [clearAuth, persistAuth, stored.token]);
+
+  const login = useCallback(async (email, password) => {
+    const response = await loginUser(email, password);
+    if (!response?.access_token || !response?.user) {
+      throw new Error(response?.detail || response?.error || 'Authentication failed');
+    }
+    persistAuth(response.access_token, response.user);
+    return response.user;
+  }, [persistAuth]);
+
+  const logout = useCallback(() => {
+    clearAuth();
+  }, [clearAuth]);
+
+  const hasFeature = useCallback((feature) => hasFeatureAccess(user, feature), [user]);
+
+  const value = useMemo(() => ({
+    user,
+    token,
+    isLoading,
+    isAuthenticated: Boolean(user && token),
+    login,
+    logout,
+    hasFeature,
+  }), [user, token, isLoading, login, logout, hasFeature]);
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+};
+
+export const useAuth = () => {
+  const context = useContext(AuthContext);
+  if (!context) {
+    throw new Error('useAuth must be used inside AuthProvider');
+  }
+  return context;
+};

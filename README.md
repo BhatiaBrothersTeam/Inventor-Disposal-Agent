@@ -54,6 +54,8 @@ pip install -r requirements.txt
 ```env
 LLM_MODEL=claude-3-5-sonnet-20241022
 ANTHROPIC_API_KEY=your_anthropic_key_here
+JWT_SECRET=your_long_random_secret_here
+JWT_EXPIRE_MINUTES=120
 # or use an OpenAI model instead:
 # LLM_MODEL=gpt-4o-mini
 # OPENAI_API_KEY=your_openai_key_here
@@ -73,3 +75,35 @@ The frontend uses:
 `http://127.0.0.1:8000/api`
 
 No frontend API URL changes are needed after this migration.
+
+## Authentication and Role Access
+
+The app now uses a shared login page and role-aware access controls.
+
+Core authentication endpoints:
+
+- `POST /api/register` with `{ name, email, password }`
+- `POST /api/login` with `{ email, password }`
+
+Both endpoints return a JWT access token and authenticated user payload.
+
+Default demo credentials:
+
+- `admin / Admin@123` (System Administrator)
+- `manager / Manager@123` (Operations Manager)
+- `analyst / Analyst@123` (Sales Analyst)
+- `operator / Operator@123` (Inventory Operator)
+
+Behavior:
+
+- Users authenticate on `/login`.
+- Backend validates credentials and returns role + permissions.
+- Frontend redirects authenticated users to `/dashboard` and shows role-specific modules only.
+- Unauthorized routes are blocked and redirected to an access denied page.
+
+Optional environment variables for auth token behavior in `server/.env`:
+
+```env
+AUTH_SECRET=change_this_secret_in_production
+AUTH_TOKEN_TTL_SECONDS=28800
+```
