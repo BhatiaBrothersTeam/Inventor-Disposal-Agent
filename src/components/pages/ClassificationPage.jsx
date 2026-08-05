@@ -1,5 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { classifyBrand, classifyItem, classifySubsidiary, fetchFilterOptions } from '../../services/api';
+import * as XLSX from 'xlsx';
+import {
+  classifyBrand,
+  classifyItem,
+  classifySubsidiary,
+  classifyUploadInventory,
+  fetchClassificationUploadDetail,
+  fetchClassificationUploads,
+  fetchFilterOptions,
+} from '../../services/api';
 import './AgentPages.css';
 
 const TIER_COLOR = {
@@ -14,7 +23,18 @@ const MODE = {
   SKU: 'sku',
   BRAND: 'brand',
   SUBSIDIARY: 'subsidiary',
+  UPLOAD: 'upload',
 };
+
+const AGE_BUCKET_OPTIONS = [
+  '3 Months',
+  '6 Months',
+  '1 Year',
+  '2 Years',
+  '3 Years',
+  '4 Years',
+  '5+ Years',
+];
 
 const asNumber = (value) => {
   const n = Number(value);
@@ -108,6 +128,10 @@ const ClassificationPage = () => {
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [uploadFile, setUploadFile] = useState(null);
+  const [uploadSummary, setUploadSummary] = useState(null);
+  const [uploadHistory, setUploadHistory] = useState([]);
+  const [selectedBatchId, setSelectedBatchId] = useState(null);
 
   const [tierFilter, setTierFilter] = useState('All');
   const [ageBucketFilter, setAgeBucketFilter] = useState('All');
@@ -124,6 +148,17 @@ const ClassificationPage = () => {
       setBrand((current) => current || nextBrands[0] || '');
       setSubsidiary((current) => current || nextSubsidiaries[0] || '');
     });
+
+    fetchClassificationUploads(20)
+      .then((data) => {
+        if (!active) return;
+        setUploadHistory(Array.isArray(data?.uploads) ? data.uploads : []);
+      })
+      .catch(() => {
+        if (!active) return;
+        setUploadHistory([]);
+      });
+
     return () => {
       active = false;
     };
@@ -135,6 +170,8 @@ const ClassificationPage = () => {
     setBrandWiseRows([]);
     setSavedRecord(null);
     setSuggestions([]);
+    setUploadSummary(null);
+    setSelectedBatchId(null);
   };
 
   const resetAndSetMode = (nextMode) => {
@@ -197,6 +234,106 @@ const ClassificationPage = () => {
       setBrandWiseRows(data?.brand_summary || data?.brand_wise || data?.brands || []);
     }
     setLoading(false);
+  };
+
+  const parseUploadFile = (file) => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        try {
+          const data = event?.target?.result;
+          const workbook = XLSX.read(data, { type: 'array' });
+          const firstSheet = workbook.SheetNames[0];
+          if (!firstSheet) {
+            reject(new Error('Uploaded file has no readable sheet'));
+            return;
+          }
+          const worksheet = workbook.Sheets[firstSheet];
+          const records = XLSX.utils.sheet_to_json(worksheet, { defval: '' });
+          resolve(records);
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error('Unable to parse upload file'));
+        }
+      };
+      reader.onerror = () => reject(new Error('Failed to read upload file'));
+      reader.readAsArrayBuffer(file);
+    });
+  };
+
+  const onClassifyUpload = async () => {
+    if (!uploadFile) return;
+
+    setLoading(true);
+    setError('');
+    clearResults();
+
+    try {
+      const records = await parseUploadFile(uploadFile);
+      if (!records.length) {
+        setError('No rows found in uploaded file.');
+        setLoading(false);
+        return;
+      }
+
+      const data = await classifyUploadInventory(uploadFile.name, records, {
+        size: uploadFile.size,
+        type: uploadFile.type,
+        last_modified: uploadFile.lastModified,
+      });
+
+      const uploadRows = normalizeRows(data);
+      setResult(data);
+      setRows(uploadRows);
+      setUploadSummary(data?.summary || null);
+      setSelectedBatchId(data?.batch_id || null);
+
+      const historyData = await fetchClassificationUploads(20);
+      setUploadHistory(Array.isArray(historyData?.uploads) ? historyData.uploads : []);
+    } catch (err) {
+      setError(err?.message || 'Upload classification failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const onOpenBatch = async (batchId) => {
+    setLoading(true);
+    setError('');
+    clearResults();
+
+    try {
+      const detail = await fetchClassificationUploadDetail(batchId);
+      const processedRows = (detail?.items || [])
+        .filter((item) => item?.status === 'processed')
+        .map((item) => ({
+          ...item.classification,
+          sku: item.classification?.sku || item.sku,
+          display_name: item.classification?.display_name || item.item_name,
+        }));
+
+      setResult({
+        batch_id: batchId,
+        batch: detail?.batch || null,
+        summary: {
+          total_records: detail?.batch?.total_records || 0,
+          processed_records: detail?.batch?.processed_records || 0,
+          failed_records: detail?.batch?.failed_records || 0,
+          status: detail?.batch?.status || 'unknown',
+        },
+      });
+      setRows(processedRows);
+      setUploadSummary({
+        total_records: detail?.batch?.total_records || 0,
+        processed_records: detail?.batch?.processed_records || 0,
+        failed_records: detail?.batch?.failed_records || 0,
+        status: detail?.batch?.status || 'unknown',
+      });
+      setSelectedBatchId(batchId);
+    } catch (err) {
+      setError(err?.message || 'Unable to load upload batch');
+    } finally {
+      setLoading(false);
+    }
   };
 
   const filteredRows = useMemo(() => {
@@ -292,6 +429,12 @@ const ClassificationPage = () => {
         >
           Classify by Subsidiary
         </button>
+        <button
+          className={`agent-tab ${mode === MODE.UPLOAD ? 'agent-tab--active' : ''}`}
+          onClick={() => resetAndSetMode(MODE.UPLOAD)}
+        >
+          Upload Inventory File
+        </button>
       </div>
 
       <div className="agent-input-card">
@@ -353,6 +496,58 @@ const ClassificationPage = () => {
                 {loading ? 'Classifying…' : 'Classify Subsidiary'}
               </button>
             </div>
+          </>
+        )}
+
+        {mode === MODE.UPLOAD && (
+          <>
+            <label className="agent-label">Inventory File (CSV / XLSX)</label>
+            <div className="agent-input-row">
+              <input
+                className="agent-input"
+                type="file"
+                accept=".csv,.xlsx,.xls"
+                onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
+              />
+              <button className="agent-button" onClick={onClassifyUpload} disabled={loading || !uploadFile}>
+                {loading ? 'Processing…' : 'Upload & Classify'}
+              </button>
+            </div>
+            {uploadHistory.length > 0 && (
+              <div style={{ marginTop: 14 }}>
+                <label className="agent-label">Recent Upload Runs</label>
+                <div className="agent-table-wrap">
+                  <table className="agent-table">
+                    <thead>
+                      <tr>
+                        <th>Batch</th>
+                        <th>File</th>
+                        <th>Status</th>
+                        <th>Processed</th>
+                        <th>Failed</th>
+                        <th>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {uploadHistory.map((row) => (
+                        <tr key={row.id}>
+                          <td>{row.id}</td>
+                          <td>{fmt(row.file_name)}</td>
+                          <td>{fmt(row.status)}</td>
+                          <td>{fmt(row.processed_records)}</td>
+                          <td>{fmt(row.failed_records)}</td>
+                          <td>
+                            <button className="agent-button agent-button--secondary" onClick={() => onOpenBatch(row.id)}>
+                              Open
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </>
         )}
 
@@ -489,6 +684,18 @@ const ClassificationPage = () => {
             </>
           )}
 
+          {mode === MODE.UPLOAD && uploadSummary && (
+            <>
+              <div className="agent-summary-grid">
+                {renderSummaryCard('Upload Batch', selectedBatchId ?? 'Not Available')}
+                {renderSummaryCard('Total Records', uploadSummary.total_records ?? 0)}
+                {renderSummaryCard('Processed', uploadSummary.processed_records ?? 0)}
+                {renderSummaryCard('Failed', uploadSummary.failed_records ?? 0)}
+                {renderSummaryCard('Status', fmt(uploadSummary.status))}
+              </div>
+            </>
+          )}
+
           {hasListOutput && (
             <div className="agent-output-card agent-output-card--full">
               <div className="agent-table-toolbar">
@@ -501,11 +708,9 @@ const ClassificationPage = () => {
                   </select>
                   <select className="agent-input" value={ageBucketFilter} onChange={(e) => setAgeBucketFilter(e.target.value)}>
                     <option value="All">All Age Buckets</option>
-                    <option value="0-180d">0-180d</option>
-                    <option value="181-365d">181-365d</option>
-                    <option value="366-730d">366-730d</option>
-                    <option value="731-1460d">731-1460d</option>
-                    <option value="1461d+">1461d+</option>
+                    {AGE_BUCKET_OPTIONS.map((bucket) => (
+                      <option key={bucket} value={bucket}>{bucket}</option>
+                    ))}
                   </select>
                   <input
                     className="agent-input"
@@ -570,6 +775,7 @@ const ClassificationPage = () => {
           {mode === MODE.SKU && 'Enter an SKU and click Classify to see results.'}
           {mode === MODE.BRAND && 'Select a brand and click Classify Brand to view summary and SKU-wise output.'}
           {mode === MODE.SUBSIDIARY && 'Select a subsidiary and click Classify Subsidiary to view brand-wise and SKU-wise output.'}
+          {mode === MODE.UPLOAD && 'Upload an inventory file to classify all SKUs and persist run history.'}
         </div>
       )}
     </div>

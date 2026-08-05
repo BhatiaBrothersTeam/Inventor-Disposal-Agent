@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import * as XLSX from 'xlsx';
 import GenericListView from './GenericListView';
-import { fetchSuppliers, fetchCustomers, fetchSales, fetchSalesKPIs, fetchSalesFilterOptions } from '../../services/api';
+import { fetchSuppliers, fetchCustomers, fetchLeads, uploadLeads, fetchSales, fetchSalesKPIs, fetchSalesFilterOptions } from '../../services/api';
 import './ExtraPages.css';
 
 const CUSTOMER_COLS = [
@@ -299,26 +300,154 @@ export const Leads = () => {
   const [data, setData] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [search, setSearch] = useState('');
+  const [filters, setFilters] = useState({
+    company_name: '',
+    city: '',
+    country: '',
+    sector_industry: '',
+    product_category: '',
+    business_type: '',
+  });
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const [total, setTotal] = useState(0);
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const [uploadSummary, setUploadSummary] = useState(null);
+  const [uploadError, setUploadError] = useState('');
+  const fileInputRef = useRef(null);
+
+  const LEAD_COLS = [
+    { key: 'lead_id', label: 'Lead ID', render: (v) => <span className="badge">#{v}</span> },
+    { key: 'company_name', label: 'Company Name', render: (v) => <span className="font-medium">{v || '—'}</span> },
+    { key: 'contact_person', label: 'Contact Person' },
+    { key: 'email', label: 'Email' },
+    { key: 'email_alternate', label: 'Alt Email' },
+    { key: 'phone', label: 'Phone' },
+    { key: 'phone_alternate', label: 'Alt Phone' },
+    { key: 'whatsapp', label: 'WhatsApp' },
+    { key: 'website', label: 'Website' },
+    { key: 'linkedin_url', label: 'LinkedIn' },
+    { key: 'city', label: 'City' },
+    { key: 'country', label: 'Country' },
+    { key: 'sector_industry', label: 'Industry' },
+    { key: 'product_category', label: 'Product Category' },
+    { key: 'product_fit_use_case', label: 'Use Case' },
+    { key: 'business_type', label: 'Business Type' },
+  ];
+
+  const pageCount = useMemo(() => Math.max(1, Math.ceil(total / pageSize)), [total, pageSize]);
+
+  const loadLeads = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const response = await fetchLeads(page, pageSize, search, filters);
+      const nextRows = (response?.data || []).map((row) => ({
+        ...row,
+        id: row.id ?? row.lead_id,
+      }));
+      setData(nextRows);
+      setTotal(response?.total || 0);
+    } catch (err) {
+      setError(err.message || 'Failed to load leads');
+      setData([]);
+      setTotal(0);
+    } finally {
+      setLoading(false);
+    }
+  }, [filters, page, pageSize, search]);
   
   useEffect(() => {
-    setLoading(true);
-    fetchSuppliers()
-      .then(suppliers => {
-        setData((suppliers || []).slice(0, 20).map((s, i) => ({
-          id: i,
-          order: `#PO-${1000 + i}`,
-          supplier: s.supplier_name,
-          amount: `$${(Math.random() * 50000).toFixed(2)}`,
-          status: ['Pending', 'Processing', 'In Transit', 'Delivered'][Math.floor(Math.random() * 4)]
-        })));
-        setError(null);
-      })
-      .catch(err => {
-        setError(err.message || 'Failed to load leads');
-        setData([]);
-      })
-      .finally(() => setLoading(false));
-  }, []);
+    loadLeads();
+  }, [loadLeads]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [search, filters, pageSize]);
+
+  const handleFilterChange = (key, value) => {
+    setFilters((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const resetFilters = () => {
+    setSearch('');
+    setFilters({
+      company_name: '',
+      city: '',
+      country: '',
+      sector_industry: '',
+      product_category: '',
+      business_type: '',
+    });
+  };
+
+  const normalizeHeader = (value) => String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+
+  const mapImportedRows = (rows) => rows.map((row) => {
+    const normalized = Object.fromEntries(
+      Object.entries(row).map(([key, value]) => [normalizeHeader(key), value]),
+    );
+    return {
+      lead_id: normalized.lead_id,
+      company_name: normalized.company_name,
+      contact_person: normalized.contact_person,
+      email: normalized.email,
+      email_alternate: normalized.email_alternate,
+      phone: normalized.phone,
+      phone_alternate: normalized.phone_alternate,
+      whatsapp: normalized.whatsapp,
+      website: normalized.website,
+      linkedin_url: normalized.linkedin_url,
+      city: normalized.city,
+      country: normalized.country,
+      sector_industry: normalized.sector_industry,
+      product_category: normalized.product_category,
+      product_fit_use_case: normalized.product_fit_use_case,
+      business_type: normalized.business_type,
+    };
+  });
+
+  const parseUploadFile = async (file) => {
+    const buffer = await file.arrayBuffer();
+    const workbook = XLSX.read(buffer, { type: 'array' });
+    const firstSheet = workbook.SheetNames[0];
+    if (!firstSheet) return [];
+    const worksheet = workbook.Sheets[firstSheet];
+    const rows = XLSX.utils.sheet_to_json(worksheet, { defval: '' });
+    return mapImportedRows(rows);
+  };
+
+  const handleUploadClick = () => {
+    fileInputRef.current?.click();
+  };
+
+  const handleFileSelected = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    setUploadBusy(true);
+    setUploadError('');
+    setUploadSummary(null);
+
+    try {
+      const importedRows = await parseUploadFile(file);
+      if (!importedRows.length) {
+        throw new Error('The uploaded file did not contain any rows.');
+      }
+      const response = await uploadLeads(importedRows);
+      if (response?.error) {
+        throw new Error(response.error);
+      }
+      setUploadSummary(response?.summary || null);
+      await loadLeads();
+    } catch (err) {
+      setUploadError(err.message || 'Upload failed');
+    } finally {
+      setUploadBusy(false);
+    }
+  };
 
   if (loading) {
     return (
@@ -341,20 +470,107 @@ export const Leads = () => {
   }
 
   return (
-    <GenericListView 
-      title="Leads" 
-      subtitle={`Tracking ${data.length} potential opportunities`}
-      addPath="/add/leads"
-      moduleName="leads"
-      initialData={data}
-      columns={[
-        { key: 'order', label: 'Lead ID', render: (v) => <span className="badge">{v}</span> },
-        { key: 'supplier', label: 'Supplier', render: (v) => <span className="font-medium">{v}</span> },
-        { key: 'amount', label: 'Amount' },
-        { key: 'status', label: 'Status' },
-        { key: 'actions', label: 'Actions' }
-      ]}
-    />
+    <div className="dashboard-container">
+      <div className="dashboard-header">
+        <div>
+          <h1 className="dashboard-title">Leads Management</h1>
+          <p className="dashboard-subtitle">Live leads from tpc_leads with search, filters, pagination, and bulk upload</p>
+        </div>
+        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+          <button className="btn-secondary" onClick={resetFilters} disabled={loading}>
+            Reset Filters
+          </button>
+          <button className="primary-btn" onClick={handleUploadClick} disabled={uploadBusy}>
+            {uploadBusy ? 'Uploading…' : 'Upload Leads'}
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".csv,.xlsx,.xls"
+            onChange={handleFileSelected}
+            style={{ display: 'none' }}
+          />
+        </div>
+      </div>
+
+      <div className="widget-box" style={{ marginBottom: 20, padding: '16px 20px' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 10 }}>
+          <input className="search-input" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search leads..." />
+          <input className="search-input" value={filters.company_name} onChange={(e) => handleFilterChange('company_name', e.target.value)} placeholder="Company name" />
+          <input className="search-input" value={filters.city} onChange={(e) => handleFilterChange('city', e.target.value)} placeholder="City" />
+          <input className="search-input" value={filters.country} onChange={(e) => handleFilterChange('country', e.target.value)} placeholder="Country" />
+          <input className="search-input" value={filters.sector_industry} onChange={(e) => handleFilterChange('sector_industry', e.target.value)} placeholder="Industry" />
+          <input className="search-input" value={filters.product_category} onChange={(e) => handleFilterChange('product_category', e.target.value)} placeholder="Product category" />
+          <input className="search-input" value={filters.business_type} onChange={(e) => handleFilterChange('business_type', e.target.value)} placeholder="Business type" />
+          <select className="filter-select" value={pageSize} onChange={(e) => setPageSize(Number(e.target.value))}>
+            <option value={10}>10 rows</option>
+            <option value={25}>25 rows</option>
+            <option value={50}>50 rows</option>
+            <option value={100}>100 rows</option>
+          </select>
+        </div>
+      </div>
+
+      {uploadSummary && (
+        <div className="widget-box" style={{ marginBottom: 20, padding: '16px 20px', borderLeft: '4px solid #16a34a' }}>
+          <h3 className="widget-header" style={{ marginTop: 0 }}>Upload Summary</h3>
+          <div className="stats-grid" style={{ marginTop: 12 }}>
+            <div><strong>{uploadSummary.total_records ?? 0}</strong><div>Total Records</div></div>
+            <div><strong>{uploadSummary.new_leads_added ?? 0}</strong><div>New Leads Added</div></div>
+            <div><strong>{uploadSummary.duplicates_skipped ?? 0}</strong><div>Duplicates Skipped</div></div>
+            <div><strong>{uploadSummary.failed_records ?? 0}</strong><div>Failed Records</div></div>
+          </div>
+        </div>
+      )}
+
+      {uploadError && (
+        <div className="widget-box" style={{ marginBottom: 20, padding: '12px 16px', borderLeft: '4px solid #ef4444', color: '#991b1b' }}>
+          {uploadError}
+        </div>
+      )}
+
+      <div className="widget-box" style={{ padding: 0, overflow: 'hidden' }}>
+        <div style={{ overflowX: 'auto' }}>
+          <table className="data-table" style={{ minWidth: '1400px' }}>
+            <thead>
+              <tr>
+                {LEAD_COLS.map((column) => (
+                  <th key={column.key}>{column.label}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {data.length === 0 ? (
+                <tr>
+                  <td colSpan={LEAD_COLS.length} style={{ textAlign: 'center', padding: '40px', color: 'var(--text-muted)' }}>
+                    No leads found.
+                  </td>
+                </tr>
+              ) : data.map((row, index) => (
+                <tr key={row.id ?? row.lead_id ?? index}>
+                  {LEAD_COLS.map((column) => (
+                    <td key={column.key}>
+                      {column.render ? column.render(row[column.key], row) : (row[column.key] || '—')}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 20px', borderTop: '1px solid var(--border)' }}>
+          <span style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>
+            Showing {total === 0 ? 0 : (page - 1) * pageSize + 1}–{Math.min(page * pageSize, total)} of {total.toLocaleString()} leads
+          </span>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className="btn-secondary" style={{ padding: '6px 14px' }} disabled={page <= 1} onClick={() => setPage((prev) => prev - 1)}>Prev</button>
+            <span style={{ padding: '6px 12px', color: 'var(--text-main)', fontSize: '0.875rem' }}>Page {pageCount ? page : 1} / {pageCount}</span>
+            <button className="btn-secondary" style={{ padding: '6px 14px' }} disabled={page >= pageCount} onClick={() => setPage((prev) => prev + 1)}>Next</button>
+          </div>
+        </div>
+      </div>
+    </div>
   );
 };
 

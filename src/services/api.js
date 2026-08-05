@@ -265,6 +265,67 @@ export const addSupplier = async (data) => {
   }
 };
 
+export const fetchLeads = async (page = 1, limit = 100, search = '', filters = {}) => {
+  try {
+    const params = new URLSearchParams({ page, limit, search });
+    if (filters.company_name) params.set('company_name', filters.company_name);
+    if (filters.city) params.set('city', filters.city);
+    if (filters.country) params.set('country', filters.country);
+    if (filters.sector_industry) params.set('sector_industry', filters.sector_industry);
+    if (filters.product_category) params.set('product_category', filters.product_category);
+    if (filters.business_type) params.set('business_type', filters.business_type);
+    const response = await fetch(
+      `${API_URL}/leads?${params.toString()}`,
+      {
+        headers: withAuthHeaders(getStoredToken()),
+      },
+    );
+    if (!response.ok) throw new Error('Network response was not ok');
+    return await response.json();
+  } catch (error) {
+    console.error('Error fetching leads:', error);
+    return { data: [], total: 0, page, totalPages: 0 };
+  }
+};
+
+export const fetchLeadFilterOptions = async () => {
+  try {
+    const response = await fetch(`${API_URL}/leads/filter-options`, {
+      headers: withAuthHeaders(getStoredToken()),
+    });
+    if (!response.ok) throw new Error('Network response was not ok');
+    return await response.json();
+  } catch (error) {
+    console.error('Error fetching lead filter options:', error);
+    return {
+      company_names: [],
+      cities: [],
+      countries: [],
+      sector_industries: [],
+      product_categories: [],
+      business_types: [],
+    };
+  }
+};
+
+export const uploadLeads = async (records) => {
+  try {
+    const response = await fetch(`${API_URL}/leads/upload`, {
+      method: 'POST',
+      headers: withAuthHeaders(getStoredToken()),
+      body: JSON.stringify({ records }),
+    });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(parseApiError(payload, 'Failed to upload leads'));
+    }
+    return payload;
+  } catch (error) {
+    console.error('Error uploading leads:', error);
+    return { error: error.message || 'Failed to upload leads' };
+  }
+};
+
 // ─── Sales API ──────────────────────────────────────────────────────────────
 
 const buildSalesParams = (filters = {}) => {
@@ -459,6 +520,101 @@ export const classifySubsidiary = async (subsidiary) => {
     return { error: e.message || 'Subsidiary classification failed' };
   }
 };
+
+export const classifyUploadInventory = async (fileName, records, fileDetails = {}) => {
+  const res = await fetch(`${API_URL}/classify/upload`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...withAuthHeaders(getStoredToken()),
+    },
+    body: JSON.stringify({
+      file_name: fileName,
+      records,
+      file_details: fileDetails,
+    }),
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || 'Upload classification failed');
+  }
+  return res.json();
+}
+
+export const fetchClassificationUploads = async (limit = 20) => {
+  const url = new URL(`${API_URL}/classify/uploads`);
+  url.searchParams.set('limit', String(limit));
+  const res = await fetch(url.toString(), {
+    headers: {
+      ...withAuthHeaders(getStoredToken()),
+    },
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || 'Failed to fetch classification uploads');
+  }
+  return res.json();
+}
+
+export const fetchClassificationUploadDetail = async (batchId) => {
+  const res = await fetch(`${API_URL}/classify/uploads/${batchId}`, {
+    headers: {
+      ...withAuthHeaders(getStoredToken()),
+    },
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || 'Failed to fetch classification upload detail');
+  }
+  return res.json();
+}
+
+export const processAgentUpload = async (agentName, fileName, records, fileDetails = {}) => {
+  const res = await fetch(`${API_URL}/agent-uploads/${encodeURIComponent(agentName)}`, {
+    method: 'POST',
+    headers: withAuthHeaders(getStoredToken()),
+    body: JSON.stringify({
+      file_name: fileName,
+      records,
+      file_details: fileDetails,
+    }),
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || 'Agent upload processing failed');
+  }
+  return res.json();
+}
+
+export const fetchAgentUploads = async (agentName, limit = 20) => {
+  const url = new URL(`${API_URL}/agent-uploads/${encodeURIComponent(agentName)}`);
+  url.searchParams.set('limit', String(limit));
+  const res = await fetch(url.toString(), {
+    headers: withAuthHeaders(getStoredToken()),
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || 'Failed to fetch agent uploads');
+  }
+  return res.json();
+}
+
+export const fetchAgentUploadDetail = async (agentName, batchId) => {
+  const res = await fetch(`${API_URL}/agent-uploads/${encodeURIComponent(agentName)}/${batchId}`, {
+    headers: withAuthHeaders(getStoredToken()),
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || 'Failed to fetch agent upload detail');
+  }
+  return res.json();
+}
 
 export const classifyDivision = async (division) => classifySubsidiary(division);
 

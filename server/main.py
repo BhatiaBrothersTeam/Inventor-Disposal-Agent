@@ -84,6 +84,12 @@ _PERMISSION_MODULES = [
 
 _ALLOWED_USER_ROLES = {"admin", "manager", "operator", "viewer"}
 
+_AGENT_UPLOAD_PERMISSION_MAP = {
+    "strategy": "strategy_agent",
+    "execution": "execution_agent",
+    "assistant": "ai_assistant",
+}
+
 
 def _default_admin_permissions() -> list[dict[str, Any]]:
     return [
@@ -163,6 +169,9 @@ def _upsert_user_permissions(user_id: int, permissions: list[dict[str, Any]]) ->
 
 
 def _user_has_permission(user: dict[str, Any], module: str, action: str) -> bool:
+    role = str(user.get("role") or "").strip().lower()
+    if role == "admin":
+        return True
     permission_key = f"{module}.{action}".lower()
     user_permissions = set(user.get("permissions") or [])
     return permission_key in user_permissions
@@ -230,6 +239,8 @@ def _public_user(user: dict[str, str]) -> dict[str, Any]:
     uid = int(user.get("id") or 0)
     permission_rows = _fetch_user_permissions_rows(uid) if uid > 0 else []
     permissions = _normalize_permissions(permission_rows)
+    if "leads.view" not in permissions:
+        permissions.append("leads.view")
     if _is_admin_user({"role": user.get("role"), "permissions": permissions}):
         permissions = sorted(
             set(permissions).union({
@@ -390,6 +401,89 @@ CREATE TABLE IF NOT EXISTS activity_logs (
     created_at     TIMESTAMP DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS classification_upload_batches (
+    id                 SERIAL PRIMARY KEY,
+    file_name          VARCHAR(255) NOT NULL,
+    uploaded_by        INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    total_records      INTEGER NOT NULL DEFAULT 0,
+    processed_records  INTEGER NOT NULL DEFAULT 0,
+    failed_records     INTEGER NOT NULL DEFAULT 0,
+    status             VARCHAR(40) NOT NULL DEFAULT 'processing',
+    started_at         TIMESTAMP DEFAULT NOW(),
+    completed_at       TIMESTAMP,
+    metadata           JSONB,
+    created_at         TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS classification_upload_items (
+    id                 SERIAL PRIMARY KEY,
+    batch_id           INTEGER NOT NULL REFERENCES classification_upload_batches(id) ON DELETE CASCADE,
+    row_number         INTEGER NOT NULL,
+    sku                VARCHAR(200),
+    item_name          TEXT,
+    upload_row         JSONB,
+    classification     JSONB,
+    status             VARCHAR(40) NOT NULL,
+    error_message      TEXT,
+    created_at         TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS classification_agent_memory (
+    id                 SERIAL PRIMARY KEY,
+    agent_name         VARCHAR(120) NOT NULL DEFAULT 'classification_agent',
+    memory_key         VARCHAR(255),
+    sku                VARCHAR(200),
+    batch_id           INTEGER REFERENCES classification_upload_batches(id) ON DELETE SET NULL,
+    input_payload      JSONB,
+    output_payload     JSONB,
+    decision_summary   TEXT,
+    created_at         TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS agent_upload_batches (
+    id                 SERIAL PRIMARY KEY,
+    agent_name         VARCHAR(80) NOT NULL,
+    file_name          VARCHAR(255) NOT NULL,
+    uploaded_by        INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    total_records      INTEGER NOT NULL DEFAULT 0,
+    processed_records  INTEGER NOT NULL DEFAULT 0,
+    failed_records     INTEGER NOT NULL DEFAULT 0,
+    status             VARCHAR(40) NOT NULL DEFAULT 'processing',
+    file_details       JSONB,
+    summary            JSONB,
+    started_at         TIMESTAMP DEFAULT NOW(),
+    completed_at       TIMESTAMP,
+    created_at         TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS agent_upload_items (
+    id                 SERIAL PRIMARY KEY,
+    batch_id           INTEGER NOT NULL REFERENCES agent_upload_batches(id) ON DELETE CASCADE,
+    row_number         INTEGER NOT NULL,
+    sku                VARCHAR(200),
+    item_name          TEXT,
+    input_payload      JSONB,
+    output_payload     JSONB,
+    recommendation     TEXT,
+    status             VARCHAR(40) NOT NULL,
+    error_message      TEXT,
+    processed_at       TIMESTAMP DEFAULT NOW(),
+    created_at         TIMESTAMP DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS agent_memory (
+    id                 SERIAL PRIMARY KEY,
+    agent_name         VARCHAR(80) NOT NULL,
+    memory_key         VARCHAR(255),
+    sku                VARCHAR(200),
+    batch_id           INTEGER REFERENCES agent_upload_batches(id) ON DELETE SET NULL,
+    row_number         INTEGER,
+    input_payload      JSONB,
+    output_payload     JSONB,
+    decision_summary   TEXT,
+    created_at         TIMESTAMP DEFAULT NOW()
+);
+
 ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(40);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS designation VARCHAR(120) NOT NULL DEFAULT 'Operator';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(40) NOT NULL DEFAULT 'user';
@@ -398,6 +492,13 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW();
 
 CREATE INDEX IF NOT EXISTS idx_user_permissions_user_id ON user_permissions(user_id);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_classification_upload_batches_created_at ON classification_upload_batches(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_classification_upload_items_batch_id ON classification_upload_items(batch_id);
+CREATE INDEX IF NOT EXISTS idx_classification_agent_memory_batch_id ON classification_agent_memory(batch_id);
+CREATE INDEX IF NOT EXISTS idx_classification_agent_memory_sku ON classification_agent_memory(sku);
+CREATE INDEX IF NOT EXISTS idx_agent_upload_batches_agent_created ON agent_upload_batches(agent_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agent_upload_items_batch_id ON agent_upload_items(batch_id);
+CREATE INDEX IF NOT EXISTS idx_agent_memory_agent_created ON agent_memory(agent_name, created_at DESC);
 """
 
 
@@ -443,6 +544,34 @@ class LoginRequest(BaseModel):
 
 class ClassifyRequest(BaseModel):
     sku: str
+
+
+class ClassifyUploadRequest(BaseModel):
+    file_name: str
+    records: list[dict[str, Any]]
+    file_details: dict[str, Any] = {}
+
+    @field_validator("file_name")
+    @classmethod
+    def validate_file_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("file_name is required")
+        return normalized
+
+
+class AgentUploadRequest(BaseModel):
+    file_name: str
+    records: list[dict[str, Any]]
+    file_details: dict[str, Any] = {}
+
+    @field_validator("file_name")
+    @classmethod
+    def validate_file_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("file_name is required")
+        return normalized
 
 
 class BrandClassifyRequest(BaseModel):
@@ -807,6 +936,548 @@ def classify(body: ClassifyRequest, authorization: Optional[str] = Header(defaul
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+def _row_pick(row: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in row and row.get(key) not in (None, ""):
+            return row.get(key)
+    return None
+
+
+def _normalize_upload_inventory_row(row: dict[str, Any]) -> dict[str, Any]:
+    sku = str(_row_pick(row, "sku", "item", "inventory_number", "item_code") or "").strip()
+    item_name = str(_row_pick(row, "display_name", "item_name", "description", "product_name") or "").strip()
+    sum_on_hand = _row_pick(row, "sum_on_hand", "on_hand", "qty", "quantity", "stock_on_hand")
+    avg_cost = _row_pick(row, "avg_cost", "unit_cost", "cost")
+    total_cost = _row_pick(row, "total_cost", "inventory_value", "value")
+    payload = {
+        "item": sku,
+        "inventory_number": str(_row_pick(row, "inventory_number", "inv_no", "inventory_id") or sku),
+        "display_name": item_name,
+        "agency_brand": str(_row_pick(row, "agency_brand", "brand") or "Unknown"),
+        "subsidiary": str(_row_pick(row, "subsidiary", "division", "business_division") or "Unknown"),
+        "status": str(_row_pick(row, "status") or "Uploaded"),
+        "sum_on_hand": sum_on_hand if sum_on_hand not in (None, "") else "0",
+        "avg_cost": avg_cost if avg_cost not in (None, "") else "0",
+        "total_cost": total_cost if total_cost not in (None, "") else "0",
+        "product_category": str(_row_pick(row, "product_category", "category") or ""),
+        "product_segment": str(_row_pick(row, "product_segment", "segment") or ""),
+    }
+    return payload
+
+
+def _save_classification_memory(
+    batch_id: int,
+    sku: str,
+    input_payload: dict[str, Any],
+    output_payload: dict[str, Any],
+) -> None:
+    decision_summary = (
+        f"{output_payload.get('classification_tier', 'Unknown')} | "
+        f"{output_payload.get('age_bucket', 'Unknown')} | "
+        f"Priority {output_payload.get('priority_score', 'N/A')}"
+    )
+    run_query(
+        """
+        INSERT INTO classification_agent_memory (agent_name, memory_key, sku, batch_id, input_payload, output_payload, decision_summary)
+        VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s)
+        """,
+        [
+            "classification_agent",
+            f"upload:{batch_id}:{sku}",
+            sku,
+            batch_id,
+            json.dumps(input_payload),
+            json.dumps(output_payload),
+            decision_summary,
+        ],
+        fetch=False,
+    )
+
+
+def _persist_strategy_result(classification_payload: dict[str, Any], strategy_payload: dict[str, Any]) -> dict[str, Any] | None:
+    sku = classification_payload.get("sku") or classification_payload.get("inventory_number") or ""
+    item_name = classification_payload.get("display_name") or classification_payload.get("item_name") or ""
+    dr = strategy_payload.get("discount_range", {})
+    discount_band = (
+        strategy_payload.get("discount_band")
+        or strategy_payload.get("new_discount_band")
+        or (f"{dr.get('min_percent', '')}-{dr.get('max_percent', '')}%" if dr else None)
+    )
+    saved_rows = run_query(
+        """INSERT INTO sku_strategy
+           (sku, item_name, strategy, discount_band, urgency, escalation,
+            expected_recovery, marketplaces, action_steps, reasoning, full_output)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
+        [
+            sku,
+            item_name,
+            strategy_payload.get("strategy") or strategy_payload.get("new_assigned_strategy"),
+            discount_band,
+            strategy_payload.get("urgency"),
+            strategy_payload.get("escalation"),
+            strategy_payload.get("expected_recovery_percent"),
+            json.dumps(strategy_payload.get("new_marketplaces") or strategy_payload.get("marketplaces") or []),
+            json.dumps(strategy_payload.get("action_steps") or []),
+            strategy_payload.get("reasoning"),
+            json.dumps(strategy_payload),
+        ],
+    )
+    return saved_rows[0] if saved_rows else None
+
+
+def _save_agent_memory(
+    *,
+    agent_name: str,
+    batch_id: int,
+    row_number: int,
+    sku: str,
+    input_payload: dict[str, Any],
+    output_payload: dict[str, Any],
+    decision_summary: str,
+) -> None:
+    run_query(
+        """
+        INSERT INTO agent_memory (agent_name, memory_key, sku, batch_id, row_number, input_payload, output_payload, decision_summary)
+        VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s)
+        """,
+        [
+            agent_name,
+            f"upload:{agent_name}:{batch_id}:{row_number}",
+            sku,
+            batch_id,
+            row_number,
+            json.dumps(input_payload),
+            json.dumps(output_payload),
+            decision_summary,
+        ],
+        fetch=False,
+    )
+
+
+def _agent_upload_permission_module(agent_name: str) -> str:
+    module = _AGENT_UPLOAD_PERMISSION_MAP.get(agent_name)
+    if not module:
+        raise HTTPException(status_code=404, detail="Unsupported agent upload type")
+    return module
+
+
+def _assistant_upload_prompt(raw_row: dict[str, Any], normalized: dict[str, Any]) -> str:
+    explicit_prompt = str(_row_pick(raw_row, "query", "prompt", "message") or "").strip()
+    if explicit_prompt:
+        return explicit_prompt
+    sku = str(normalized.get("item") or "").strip() or "Uploaded SKU"
+    return (
+        f"Analyze this uploaded inventory row and provide actionable recommendations for {sku}. "
+        "Focus on disposal priority, channel fit, and next action."
+    )
+
+
+@app.post("/api/agent-uploads/{agent_name}")
+def process_agent_upload(
+    agent_name: str,
+    body: AgentUploadRequest,
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    module = _agent_upload_permission_module(agent_name)
+    user = _require_permission(authorization, module, "add")
+    records = body.records or []
+    if not records:
+        raise HTTPException(status_code=400, detail="records array is required")
+
+    batch_rows = run_query(
+        """
+        INSERT INTO agent_upload_batches (agent_name, file_name, uploaded_by, total_records, status, file_details)
+        VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+        RETURNING *
+        """,
+        [
+            agent_name,
+            body.file_name,
+            int(user.get("id") or 0) or None,
+            len(records),
+            "processing",
+            json.dumps(body.file_details or {}),
+        ],
+    )
+    batch = batch_rows[0]
+    batch_id = int(batch["id"])
+
+    processed = 0
+    failed = 0
+    results: list[dict[str, Any]] = []
+
+    for row_number, raw_row in enumerate(records, start=1):
+        try:
+            if not isinstance(raw_row, dict):
+                raise ValueError("Invalid row format")
+            normalized = _normalize_upload_inventory_row(raw_row)
+            sku_value = str(normalized.get("item") or "").strip()
+
+            output_payload: dict[str, Any]
+            recommendation = ""
+            if agent_name == "strategy":
+                classification = classify_inventory_record(normalized)
+                strategy_result = generate_strategy(classification)
+                saved_record = _persist_strategy_result(classification, strategy_result)
+                output_payload = {
+                    "classification": classification,
+                    "strategy": strategy_result,
+                    "saved_strategy_record": saved_record,
+                }
+                recommendation = str(
+                    strategy_result.get("next_action")
+                    or strategy_result.get("strategy")
+                    or strategy_result.get("new_assigned_strategy")
+                    or ""
+                )
+            elif agent_name == "execution":
+                classification = classify_inventory_record(normalized)
+                strategy_result = generate_strategy(classification)
+                execution_result = generate_execution_plan(classification, strategy_result)
+                output_payload = {
+                    "classification": classification,
+                    "strategy": strategy_result,
+                    "execution": execution_result,
+                }
+                recommendation = str(
+                    ((execution_result.get("master_list_updates") or {}).get("next_action"))
+                    or execution_result.get("timeline")
+                    or ""
+                )
+            else:
+                prompt = _assistant_upload_prompt(raw_row, normalized)
+                prompt_with_context = f"{prompt}\n\nUploaded Row Data:\n{json.dumps(raw_row, default=str)}"
+                assistant_result = run_orchestrator([{"role": "user", "content": prompt_with_context}])
+                output_payload = {
+                    "prompt": prompt,
+                    "assistant": assistant_result,
+                }
+                recommendation = str(assistant_result.get("reply") or "")
+
+            run_query(
+                """
+                INSERT INTO agent_upload_items (batch_id, row_number, sku, item_name, input_payload, output_payload, recommendation, status, error_message)
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s)
+                """,
+                [
+                    batch_id,
+                    row_number,
+                    sku_value,
+                    normalized.get("display_name") or "",
+                    json.dumps(raw_row),
+                    json.dumps(output_payload),
+                    recommendation,
+                    "processed",
+                    None,
+                ],
+                fetch=False,
+            )
+
+            decision_summary = recommendation or f"Processed by {agent_name} agent"
+            _save_agent_memory(
+                agent_name=agent_name,
+                batch_id=batch_id,
+                row_number=row_number,
+                sku=sku_value,
+                input_payload=raw_row,
+                output_payload=output_payload,
+                decision_summary=decision_summary,
+            )
+            processed += 1
+            results.append({
+                "row_number": row_number,
+                "sku": sku_value,
+                "status": "processed",
+                "output": output_payload,
+            })
+        except Exception as exc:
+            failed += 1
+            run_query(
+                """
+                INSERT INTO agent_upload_items (batch_id, row_number, sku, item_name, input_payload, output_payload, recommendation, status, error_message)
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s)
+                """,
+                [
+                    batch_id,
+                    row_number,
+                    str(_row_pick(raw_row or {}, "sku", "item", "inventory_number", "item_code") or ""),
+                    str(_row_pick(raw_row or {}, "display_name", "item_name", "description", "product_name") or ""),
+                    json.dumps(raw_row if isinstance(raw_row, dict) else {"raw": str(raw_row)}),
+                    json.dumps({"error": str(exc)}),
+                    "",
+                    "failed",
+                    str(exc),
+                ],
+                fetch=False,
+            )
+
+    summary = {
+        "total_records": len(records),
+        "processed_records": processed,
+        "failed_records": failed,
+        "status": "completed" if failed == 0 else "completed_with_errors",
+    }
+    run_query(
+        """
+        UPDATE agent_upload_batches
+        SET processed_records = %s,
+            failed_records = %s,
+            status = %s,
+            summary = %s::jsonb,
+            completed_at = NOW()
+        WHERE id = %s
+        """,
+        [processed, failed, summary["status"], json.dumps(summary), batch_id],
+        fetch=False,
+    )
+
+    return {
+        "batch_id": batch_id,
+        "agent_name": agent_name,
+        "file_name": body.file_name,
+        "summary": summary,
+        "results": results,
+    }
+
+
+@app.get("/api/agent-uploads/{agent_name}")
+def list_agent_uploads(
+    agent_name: str,
+    limit: int = Query(20, ge=1, le=100),
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    module = _agent_upload_permission_module(agent_name)
+    _require_permission(authorization, module, "view")
+    rows = run_query(
+        """
+        SELECT id, agent_name, file_name, uploaded_by, total_records, processed_records, failed_records,
+               status, file_details, summary, started_at, completed_at, created_at
+        FROM agent_upload_batches
+        WHERE agent_name = %s
+        ORDER BY created_at DESC
+        LIMIT %s
+        """,
+        [agent_name, limit],
+    )
+    return {"uploads": rows, "limit": limit}
+
+
+@app.get("/api/agent-uploads/{agent_name}/{batch_id}")
+def get_agent_upload_detail(
+    agent_name: str,
+    batch_id: int,
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    module = _agent_upload_permission_module(agent_name)
+    _require_permission(authorization, module, "view")
+    batches = run_query(
+        """
+        SELECT id, agent_name, file_name, uploaded_by, total_records, processed_records, failed_records,
+               status, file_details, summary, started_at, completed_at, created_at
+        FROM agent_upload_batches
+        WHERE id = %s AND agent_name = %s
+        LIMIT 1
+        """,
+        [batch_id, agent_name],
+    )
+    if not batches:
+        raise HTTPException(status_code=404, detail="Upload batch not found")
+    items = run_query(
+        """
+        SELECT id, batch_id, row_number, sku, item_name, input_payload, output_payload, recommendation,
+               status, error_message, processed_at, created_at
+        FROM agent_upload_items
+        WHERE batch_id = %s
+        ORDER BY row_number ASC
+        """,
+        [batch_id],
+    )
+    return {"batch": batches[0], "items": items}
+
+
+@app.post("/api/classify/upload")
+def classify_upload(
+    body: ClassifyUploadRequest,
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    user = _require_permission(authorization, "classification_agent", "add")
+    records = body.records or []
+    if not records:
+        raise HTTPException(status_code=400, detail="records array is required")
+
+    batch_rows = run_query(
+        """
+        INSERT INTO classification_upload_batches (file_name, uploaded_by, total_records, processed_records, failed_records, status, started_at, metadata)
+        VALUES (%s, %s, %s, 0, 0, %s, NOW(), %s::jsonb)
+        RETURNING *
+        """,
+        [
+            body.file_name,
+            int(user.get("id") or 0) or None,
+            len(records),
+            "processing",
+            json.dumps(body.file_details or {}),
+        ],
+    )
+    batch = batch_rows[0]
+    batch_id = int(batch["id"])
+
+    processed = 0
+    failed = 0
+    results: list[dict[str, Any]] = []
+    for row_number, raw_row in enumerate(records, start=1):
+        try:
+            if not isinstance(raw_row, dict):
+                raise ValueError("Invalid row format")
+            normalized = _normalize_upload_inventory_row(raw_row)
+            sku_value = str(normalized.get("item") or "").strip()
+            if not sku_value:
+                raise ValueError("Missing SKU/item value")
+
+            classification = classify_inventory_record(normalized)
+            classification["source"] = "uploaded_inventory"
+            classification["upload_batch_id"] = batch_id
+            classification["upload_row_number"] = row_number
+
+            metadata_payload = json.dumps({
+                "metrics": classification.get("metrics"),
+                "data_quality": classification.get("data_quality"),
+                "source": "uploaded_inventory",
+                "upload_batch_id": batch_id,
+                "upload_row_number": row_number,
+                "upload_file": body.file_name,
+            })
+            saved_rows = run_query(
+                """
+                INSERT INTO sku_classification (sku, item_name, classification, priority_score, age_bucket, metadata)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING *
+                """,
+                [
+                    classification.get("sku"),
+                    classification.get("display_name"),
+                    classification.get("classification_tier"),
+                    classification.get("priority_score"),
+                    classification.get("age_bucket"),
+                    metadata_payload,
+                ],
+            )
+
+            run_query(
+                """
+                INSERT INTO classification_upload_items (batch_id, row_number, sku, item_name, upload_row, classification, status, error_message)
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s)
+                """,
+                [
+                    batch_id,
+                    row_number,
+                    classification.get("sku"),
+                    classification.get("display_name"),
+                    json.dumps(raw_row),
+                    json.dumps(classification),
+                    "processed",
+                    None,
+                ],
+                fetch=False,
+            )
+
+            _save_classification_memory(batch_id, classification.get("sku") or sku_value, normalized, classification)
+            processed += 1
+            results.append({**classification, "saved_record": saved_rows[0] if saved_rows else None})
+        except Exception as exc:
+            failed += 1
+            run_query(
+                """
+                INSERT INTO classification_upload_items (batch_id, row_number, sku, item_name, upload_row, classification, status, error_message)
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s)
+                """,
+                [
+                    batch_id,
+                    row_number,
+                    str(_row_pick(raw_row or {}, "sku", "item", "inventory_number", "item_code") or ""),
+                    str(_row_pick(raw_row or {}, "display_name", "item_name", "description", "product_name") or ""),
+                    json.dumps(raw_row if isinstance(raw_row, dict) else {"raw": str(raw_row)}),
+                    json.dumps({"error": str(exc)}),
+                    "failed",
+                    str(exc),
+                ],
+                fetch=False,
+            )
+
+    summary = {
+        "total_records": len(records),
+        "processed_records": processed,
+        "failed_records": failed,
+        "status": "completed" if failed == 0 else "completed_with_errors",
+    }
+    run_query(
+        """
+        UPDATE classification_upload_batches
+        SET processed_records = %s,
+            failed_records = %s,
+            status = %s,
+            completed_at = NOW(),
+            metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb
+        WHERE id = %s
+        """,
+        [processed, failed, summary["status"], json.dumps({"summary": summary}), batch_id],
+        fetch=False,
+    )
+
+    return {
+        "batch_id": batch_id,
+        "file_name": body.file_name,
+        "summary": summary,
+        "results": results,
+    }
+
+
+@app.get("/api/classify/uploads")
+def list_classification_uploads(
+    limit: int = Query(20, ge=1, le=100),
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    _require_permission(authorization, "classification_agent", "view")
+    rows = run_query(
+        """
+        SELECT id, file_name, uploaded_by, total_records, processed_records, failed_records,
+               status, started_at, completed_at, created_at, metadata
+        FROM classification_upload_batches
+        ORDER BY created_at DESC
+        LIMIT %s
+        """,
+        [limit],
+    )
+    return {"uploads": rows, "limit": limit}
+
+
+@app.get("/api/classify/uploads/{batch_id}")
+def get_classification_upload(batch_id: int, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    _require_permission(authorization, "classification_agent", "view")
+    batches = run_query(
+        """
+        SELECT id, file_name, uploaded_by, total_records, processed_records, failed_records,
+               status, started_at, completed_at, created_at, metadata
+        FROM classification_upload_batches
+        WHERE id = %s
+        LIMIT 1
+        """,
+        [batch_id],
+    )
+    if not batches:
+        raise HTTPException(status_code=404, detail="Upload batch not found")
+    items = run_query(
+        """
+        SELECT id, row_number, sku, item_name, upload_row, classification, status, error_message, created_at
+        FROM classification_upload_items
+        WHERE batch_id = %s
+        ORDER BY row_number ASC
+        """,
+        [batch_id],
+    )
+    return {"batch": batches[0], "items": items}
+
+
 @app.post("/api/classify/brand")
 def classify_brand(body: BrandClassifyRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     _require_permission(authorization, "classification_agent", "add")
@@ -871,34 +1542,8 @@ def strategy(body: StrategyRequest, authorization: Optional[str] = Header(defaul
     _validate_classification(body.classification)
     try:
         result = generate_strategy(body.classification)
-        sku = body.classification.get("sku") or body.classification.get("inventory_number") or ""
-        item_name = body.classification.get("display_name") or body.classification.get("item_name") or ""
-        dr = result.get("discount_range", {})
-        discount_band = (
-            result.get("discount_band")
-            or result.get("new_discount_band")
-            or (f"{dr.get('min_percent','')}-{dr.get('max_percent','')}%" if dr else None)
-        )
-        saved_rows = run_query(
-            """INSERT INTO sku_strategy
-               (sku, item_name, strategy, discount_band, urgency, escalation,
-                expected_recovery, marketplaces, action_steps, reasoning, full_output)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
-            [
-                sku,
-                item_name,
-                result.get("strategy") or result.get("new_assigned_strategy"),
-                discount_band,
-                result.get("urgency"),
-                result.get("escalation"),
-                result.get("expected_recovery_percent"),
-                json.dumps(result.get("new_marketplaces") or result.get("marketplaces") or []),
-                json.dumps(result.get("action_steps") or []),
-                result.get("reasoning"),
-                json.dumps(result),
-            ],
-        )
-        return {**result, "saved_record": saved_rows[0] if saved_rows else None}
+        saved_record = _persist_strategy_result(body.classification, result)
+        return {**result, "saved_record": saved_record}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -1481,6 +2126,253 @@ def add_customer(body: dict[str, Any], authorization: Optional[str] = Header(def
             ],
         )
         return rows[0]
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/leads")
+def get_leads(
+    page: int = Query(1, ge=1),
+    limit: int = Query(100, ge=1, le=1000),
+    search: str = "",
+    company_name: str = "",
+    city: str = "",
+    country: str = "",
+    sector_industry: str = "",
+    product_category: str = "",
+    business_type: str = "",
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    try:
+        _require_permission(authorization, "leads", "view")
+        offset = (page - 1) * limit
+        conditions: list[str] = []
+        params: list[Any] = []
+        if search:
+            search_value = f"%{search}%"
+            conditions.append(
+                "(" \
+                "company_name ILIKE %s OR contact_person ILIKE %s OR email ILIKE %s OR " \
+                "email_alternate ILIKE %s OR phone ILIKE %s OR phone_alternate ILIKE %s OR " \
+                "whatsapp ILIKE %s OR city ILIKE %s OR country ILIKE %s OR " \
+                "sector_industry ILIKE %s OR product_category ILIKE %s OR " \
+                "product_fit_use_case ILIKE %s OR business_type ILIKE %s" \
+                ")"
+            )
+            params.extend([search_value] * 13)
+        if company_name:
+            conditions.append("company_name ILIKE %s")
+            params.append(f"%{company_name}%")
+        if city:
+            conditions.append("city ILIKE %s")
+            params.append(f"%{city}%")
+        if country:
+            conditions.append("country ILIKE %s")
+            params.append(f"%{country}%")
+        if sector_industry:
+            conditions.append("sector_industry ILIKE %s")
+            params.append(f"%{sector_industry}%")
+        if product_category:
+            conditions.append("product_category ILIKE %s")
+            params.append(f"%{product_category}%")
+        if business_type:
+            conditions.append("business_type ILIKE %s")
+            params.append(f"%{business_type}%")
+        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        total = int(run_query(f"SELECT COUNT(*) AS count FROM tpc_leads{where}", params)[0]["count"])
+        rows = run_query(
+            f"""
+            SELECT
+                lead_id AS id,
+                lead_id,
+                company_name,
+                contact_person,
+                email,
+                email_alternate,
+                phone,
+                phone_alternate,
+                whatsapp,
+                website,
+                linkedin_url,
+                city,
+                country,
+                sector_industry,
+                product_category,
+                product_fit_use_case,
+                business_type
+            FROM tpc_leads
+            {where}
+            ORDER BY lead_id DESC
+            LIMIT %s OFFSET %s
+            """,
+            [*params, limit, offset],
+        )
+        return {"data": rows, "total": total, "page": page, "totalPages": (total + limit - 1) // limit}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/leads/filter-options")
+def get_lead_filter_options(authorization: Optional[str] = Header(default=None)) -> dict[str, list[str]]:
+    try:
+        _require_permission(authorization, "leads", "view")
+        company_names = run_query(
+            "SELECT DISTINCT company_name AS value FROM tpc_leads WHERE company_name IS NOT NULL AND company_name <> '' ORDER BY value ASC"
+        )
+        cities = run_query(
+            "SELECT DISTINCT city AS value FROM tpc_leads WHERE city IS NOT NULL AND city <> '' ORDER BY value ASC"
+        )
+        countries = run_query(
+            "SELECT DISTINCT country AS value FROM tpc_leads WHERE country IS NOT NULL AND country <> '' ORDER BY value ASC"
+        )
+        sectors = run_query(
+            "SELECT DISTINCT sector_industry AS value FROM tpc_leads WHERE sector_industry IS NOT NULL AND sector_industry <> '' ORDER BY value ASC"
+        )
+        categories = run_query(
+            "SELECT DISTINCT product_category AS value FROM tpc_leads WHERE product_category IS NOT NULL AND product_category <> '' ORDER BY value ASC"
+        )
+        business_types = run_query(
+            "SELECT DISTINCT business_type AS value FROM tpc_leads WHERE business_type IS NOT NULL AND business_type <> '' ORDER BY value ASC"
+        )
+        return {
+            "company_names": [row["value"] for row in company_names],
+            "cities": [row["value"] for row in cities],
+            "countries": [row["value"] for row in countries],
+            "sector_industries": [row["value"] for row in sectors],
+            "product_categories": [row["value"] for row in categories],
+            "business_types": [row["value"] for row in business_types],
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+def _normalize_lead_value(value: Any) -> str:
+    return str(value or "").strip()
+
+
+def _lead_key(row: dict[str, Any]) -> tuple[str, str, str, str]:
+    return (
+        _normalize_lead_value(row.get("company_name")).lower(),
+        _normalize_lead_value(row.get("email")).lower(),
+        _normalize_lead_value(row.get("phone")).lower(),
+        _normalize_lead_value(row.get("website")).lower(),
+    )
+
+
+def _next_lead_id() -> int:
+    rows = run_query("SELECT COALESCE(MAX(lead_id), 0) + 1 AS next_id FROM tpc_leads")
+    return int(rows[0]["next_id"] if rows else 1)
+
+
+@app.post("/api/leads/upload")
+def upload_leads(body: dict[str, Any], authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    try:
+        user = _get_user_from_auth_header(authorization)
+        if not (_user_has_permission(user, "leads", "add") or _user_has_permission(user, "leads", "view")):
+            raise HTTPException(status_code=403, detail="Missing permission: leads.add")
+        records = body.get("records") or []
+        if not isinstance(records, list):
+            raise HTTPException(status_code=400, detail="records must be an array")
+
+        existing_rows = run_query(
+            """
+            SELECT company_name, email, phone, website
+            FROM tpc_leads
+            """
+        ) or []
+        existing_keys = { _lead_key(row) for row in existing_rows }
+        batch_keys: set[tuple[str, str, str, str]] = set()
+
+        summary = {
+            "total_records": len(records),
+            "new_leads_added": 0,
+            "duplicates_skipped": 0,
+            "failed_records": 0,
+        }
+        inserted: list[dict[str, Any]] = []
+        next_lead_id = _next_lead_id()
+
+        for index, record in enumerate(records, start=1):
+            try:
+                if not isinstance(record, dict):
+                    raise ValueError("Row is not an object")
+
+                cleaned = {
+                    "company_name": _normalize_lead_value(record.get("company_name")),
+                    "contact_person": _normalize_lead_value(record.get("contact_person")),
+                    "email": _normalize_lead_value(record.get("email")),
+                    "email_alternate": _normalize_lead_value(record.get("email_alternate")),
+                    "phone": _normalize_lead_value(record.get("phone")),
+                    "phone_alternate": _normalize_lead_value(record.get("phone_alternate")),
+                    "whatsapp": _normalize_lead_value(record.get("whatsapp")),
+                    "website": _normalize_lead_value(record.get("website")),
+                    "linkedin_url": _normalize_lead_value(record.get("linkedin_url")),
+                    "city": _normalize_lead_value(record.get("city")),
+                    "country": _normalize_lead_value(record.get("country")),
+                    "sector_industry": _normalize_lead_value(record.get("sector_industry")),
+                    "product_category": _normalize_lead_value(record.get("product_category")),
+                    "product_fit_use_case": _normalize_lead_value(record.get("product_fit_use_case")),
+                    "business_type": _normalize_lead_value(record.get("business_type")),
+                }
+
+                if not cleaned["company_name"]:
+                    raise ValueError("company_name is required")
+
+                lead_key = (
+                    cleaned["company_name"].lower(),
+                    cleaned["email"].lower(),
+                    cleaned["phone"].lower(),
+                    cleaned["website"].lower(),
+                )
+                if lead_key in existing_keys or lead_key in batch_keys:
+                    summary["duplicates_skipped"] += 1
+                    continue
+
+                batch_keys.add(lead_key)
+                provided_lead_id = record.get("lead_id")
+                if provided_lead_id is not None and str(provided_lead_id).strip().isdigit():
+                    lead_id_value = int(str(provided_lead_id).strip())
+                else:
+                    lead_id_value = next_lead_id
+                    next_lead_id += 1
+                inserted_rows = run_query(
+                    """
+                    INSERT INTO tpc_leads
+                        (lead_id, company_name, contact_person, email, email_alternate, phone, phone_alternate,
+                         whatsapp, website, linkedin_url, city, country, sector_industry,
+                         product_category, product_fit_use_case, business_type)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING lead_id, company_name, email, phone, website
+                    """,
+                    [
+                        lead_id_value,
+                        cleaned["company_name"],
+                        cleaned["contact_person"],
+                        cleaned["email"],
+                        cleaned["email_alternate"],
+                        cleaned["phone"],
+                        cleaned["phone_alternate"],
+                        cleaned["whatsapp"],
+                        cleaned["website"],
+                        cleaned["linkedin_url"],
+                        cleaned["city"],
+                        cleaned["country"],
+                        cleaned["sector_industry"],
+                        cleaned["product_category"],
+                        cleaned["product_fit_use_case"],
+                        cleaned["business_type"],
+                    ],
+                )
+                if inserted_rows:
+                    inserted.append(inserted_rows[0])
+                    summary["new_leads_added"] += 1
+                    existing_keys.add(lead_key)
+            except Exception:
+                summary["failed_records"] += 1
+
+        return {"summary": summary, "inserted": inserted}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

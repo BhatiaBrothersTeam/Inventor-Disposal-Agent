@@ -1,5 +1,13 @@
-import React, { useState } from 'react';
-import { classifyItem, executeStrategy, generateStrategy } from '../../services/api';
+import React, { useEffect, useState } from 'react';
+import * as XLSX from 'xlsx';
+import {
+  classifyItem,
+  executeStrategy,
+  fetchAgentUploadDetail,
+  fetchAgentUploads,
+  generateStrategy,
+  processAgentUpload,
+} from '../../services/api';
 import './AgentPages.css';
 
 const ExecutionPage = () => {
@@ -7,8 +15,49 @@ const ExecutionPage = () => {
   const [classification, setClassification] = useState(null);
   const [strategy, setStrategy] = useState(null);
   const [execution, setExecution] = useState(null);
+  const [uploadFile, setUploadFile] = useState(null);
+  const [uploadSummary, setUploadSummary] = useState(null);
+  const [uploadRows, setUploadRows] = useState([]);
+  const [uploadHistory, setUploadHistory] = useState([]);
+  const [selectedBatchId, setSelectedBatchId] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    fetchAgentUploads('execution', 20)
+      .then((data) => {
+        if (!active) return;
+        setUploadHistory(Array.isArray(data?.uploads) ? data.uploads : []);
+      })
+      .catch(() => {
+        if (!active) return;
+        setUploadHistory([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const parseUploadFile = (file) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      try {
+        const wb = XLSX.read(event?.target?.result, { type: 'array' });
+        const sheetName = wb.SheetNames[0];
+        if (!sheetName) {
+          reject(new Error('Uploaded file has no readable sheet'));
+          return;
+        }
+        const ws = wb.Sheets[sheetName];
+        resolve(XLSX.utils.sheet_to_json(ws, { defval: '' }));
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('Unable to parse upload file'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Failed to read upload file'));
+    reader.readAsArrayBuffer(file);
+  });
 
   const onExecute = async () => {
     const cleanSku = sku.trim();
@@ -18,6 +67,9 @@ const ExecutionPage = () => {
     setClassification(null);
     setStrategy(null);
     setExecution(null);
+    setUploadSummary(null);
+    setUploadRows([]);
+    setSelectedBatchId(null);
 
     const c = await classifyItem(cleanSku);
     if (c?.error) { setError(c.error); setLoading(false); return; }
@@ -32,6 +84,70 @@ const ExecutionPage = () => {
     setStrategy(s);
     setExecution(e);
     setLoading(false);
+  };
+
+  const onProcessUpload = async () => {
+    if (!uploadFile) return;
+    setLoading(true);
+    setError('');
+    setClassification(null);
+    setStrategy(null);
+    setExecution(null);
+
+    try {
+      const records = await parseUploadFile(uploadFile);
+      if (!records.length) {
+        setError('No rows found in uploaded file.');
+        setLoading(false);
+        return;
+      }
+
+      const data = await processAgentUpload('execution', uploadFile.name, records, {
+        size: uploadFile.size,
+        type: uploadFile.type,
+        last_modified: uploadFile.lastModified,
+      });
+      setUploadSummary(data?.summary || null);
+      setSelectedBatchId(data?.batch_id || null);
+      setUploadRows(Array.isArray(data?.results) ? data.results : []);
+
+      const refreshed = await fetchAgentUploads('execution', 20);
+      setUploadHistory(Array.isArray(refreshed?.uploads) ? refreshed.uploads : []);
+    } catch (err) {
+      setError(err?.message || 'Upload processing failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const onOpenBatch = async (batchId) => {
+    setLoading(true);
+    setError('');
+    setClassification(null);
+    setStrategy(null);
+    setExecution(null);
+    try {
+      const data = await fetchAgentUploadDetail('execution', batchId);
+      const rows = (data?.items || [])
+        .filter((item) => item.status === 'processed')
+        .map((item) => ({
+          row_number: item.row_number,
+          sku: item.sku,
+          output: item.output_payload,
+        }));
+      setUploadRows(rows);
+      setSelectedBatchId(batchId);
+      setUploadSummary({
+        total_records: data?.batch?.total_records || 0,
+        processed_records: data?.batch?.processed_records || 0,
+        failed_records: data?.batch?.failed_records || 0,
+        status: data?.batch?.status || 'unknown',
+      });
+    } catch (err) {
+      setError(err?.message || 'Failed to load batch details');
+    } finally {
+      setLoading(false);
+    }
   };
 
   const platforms = execution?.marketplace_engine?.selected_platforms
@@ -63,6 +179,103 @@ const ExecutionPage = () => {
         </div>
         {error && <div className="agent-error">{error}</div>}
       </div>
+
+      <div className="agent-input-card" style={{ marginTop: 12 }}>
+        <label className="agent-label">Upload Inventory File (CSV / XLSX)</label>
+        <div className="agent-input-row">
+          <input
+            className="agent-input"
+            type="file"
+            accept=".csv,.xlsx,.xls"
+            onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
+          />
+          <button className="agent-button" onClick={onProcessUpload} disabled={loading || !uploadFile}>
+            {loading ? 'Processing…' : 'Upload & Generate Execution'}
+          </button>
+        </div>
+        {uploadHistory.length > 0 && (
+          <div className="agent-table-wrap" style={{ marginTop: 12 }}>
+            <table className="agent-table">
+              <thead>
+                <tr>
+                  <th>Batch</th>
+                  <th>File</th>
+                  <th>Status</th>
+                  <th>Processed</th>
+                  <th>Failed</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {uploadHistory.map((row) => (
+                  <tr key={row.id}>
+                    <td>{row.id}</td>
+                    <td>{row.file_name || 'Not Available'}</td>
+                    <td>{row.status || 'Not Available'}</td>
+                    <td>{row.processed_records ?? 0}</td>
+                    <td>{row.failed_records ?? 0}</td>
+                    <td>
+                      <button className="agent-button agent-button--secondary" onClick={() => onOpenBatch(row.id)}>
+                        Open
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {uploadSummary && (
+        <div className="agent-summary-grid">
+          <div className="agent-output-card"><h3>Upload Batch</h3><div className="agent-summary-value">{selectedBatchId ?? 'Not Available'}</div></div>
+          <div className="agent-output-card"><h3>Total Records</h3><div className="agent-summary-value">{uploadSummary.total_records ?? 0}</div></div>
+          <div className="agent-output-card"><h3>Processed</h3><div className="agent-summary-value">{uploadSummary.processed_records ?? 0}</div></div>
+          <div className="agent-output-card"><h3>Failed</h3><div className="agent-summary-value">{uploadSummary.failed_records ?? 0}</div></div>
+          <div className="agent-output-card"><h3>Status</h3><div className="agent-summary-value">{uploadSummary.status || 'unknown'}</div></div>
+        </div>
+      )}
+
+      {uploadRows.length > 0 && (
+        <div className="agent-output-card agent-output-card--full" style={{ marginTop: 14 }}>
+          <h3>Uploaded Execution Output</h3>
+          <div className="agent-table-wrap">
+            <table className="agent-table">
+              <thead>
+                <tr>
+                  <th>Row</th>
+                  <th>SKU</th>
+                  <th>Tier</th>
+                  <th>Strategy</th>
+                  <th>Platforms</th>
+                  <th>Next Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {uploadRows.map((row) => {
+                  const payload = row.output || {};
+                  const cls = payload.classification || {};
+                  const stg = payload.strategy || {};
+                  const exe = payload.execution || {};
+                  const platforms = exe?.marketplace_engine?.selected_platforms || [];
+                  const nextAction = exe?.master_list_updates?.next_action || exe?.timeline || 'Not Available';
+                  return (
+                    <tr key={`${row.row_number}-${row.sku || 'sku'}`}>
+                      <td>{row.row_number}</td>
+                      <td>{row.sku || cls.sku || 'Not Available'}</td>
+                      <td>{cls.classification_tier || 'Not Available'}</td>
+                      <td>{stg.new_assigned_strategy || stg.strategy || 'Not Available'}</td>
+                      <td>{platforms.length ? platforms.join(', ') : 'Not Available'}</td>
+                      <td>{nextAction}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {(classification || strategy || execution) ? (
         <div className="agent-output">

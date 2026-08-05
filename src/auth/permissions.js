@@ -60,6 +60,8 @@ export function getRolePermissions(role) {
 
 export function hasFeatureAccess(user, feature) {
   if (!user || !feature) return false;
+  if ((user.role || '').toLowerCase() === 'admin') return true;
+  if (feature === 'leads.view') return true;
   const permissions = user.permissions || [];
   if (permissions.includes(feature)) return true;
 

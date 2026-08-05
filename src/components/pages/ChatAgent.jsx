@@ -1,6 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Send, Bot, User, Sparkles, Trash2, Copy, Check, AlertTriangle, TrendingDown, Target, Zap, BarChart2 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import * as XLSX from 'xlsx';
+import { fetchAgentUploadDetail, fetchAgentUploads, processAgentUpload } from '../../services/api';
 import './ChatAgent.css';
 
 const API_URL = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api').replace(/\/$/, '');
@@ -255,6 +257,11 @@ const ChatAgent = () => {
   const [copiedIndex, setCopiedIndex] = useState(null);
   const [skuHistoryQuery, setSkuHistoryQuery] = useState('');
   const [historyContext, setHistoryContext] = useState('auto');
+  const [uploadFile, setUploadFile] = useState(null);
+  const [uploadSummary, setUploadSummary] = useState(null);
+  const [uploadRows, setUploadRows] = useState([]);
+  const [uploadHistory, setUploadHistory] = useState([]);
+  const [selectedBatchId, setSelectedBatchId] = useState(null);
   const bottomRef = useRef(null);
   const textareaRef = useRef(null);
   const abortRef = useRef(null);
@@ -265,12 +272,48 @@ const ChatAgent = () => {
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
+  useEffect(() => {
+    let active = true;
+    fetchAgentUploads('assistant', 20)
+      .then((data) => {
+        if (!active) return;
+        setUploadHistory(Array.isArray(data?.uploads) ? data.uploads : []);
+      })
+      .catch(() => {
+        if (!active) return;
+        setUploadHistory([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const autoResize = () => {
     const ta = textareaRef.current;
     if (!ta) return;
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight, 160) + 'px';
   };
+
+  const parseUploadFile = (file) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      try {
+        const wb = XLSX.read(event?.target?.result, { type: 'array' });
+        const sheetName = wb.SheetNames[0];
+        if (!sheetName) {
+          reject(new Error('Uploaded file has no readable sheet'));
+          return;
+        }
+        const ws = wb.Sheets[sheetName];
+        resolve(XLSX.utils.sheet_to_json(ws, { defval: '' }));
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('Unable to parse upload file'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Failed to read upload file'));
+    reader.readAsArrayBuffer(file);
+  });
 
   const sendMessage = async (text) => {
     const query = (text || input).trim();
@@ -325,6 +368,62 @@ const ChatAgent = () => {
   };
 
   const clearChat = () => setMessages([]);
+
+  const onProcessUpload = async () => {
+    if (!uploadFile || loading) return;
+    setLoading(true);
+    try {
+      const records = await parseUploadFile(uploadFile);
+      if (!records.length) {
+        setMessages((prev) => [...prev, { role: 'assistant', content: '**Error:** No rows found in uploaded file.', isError: true }]);
+        setLoading(false);
+        return;
+      }
+
+      const data = await processAgentUpload('assistant', uploadFile.name, records, {
+        size: uploadFile.size,
+        type: uploadFile.type,
+        last_modified: uploadFile.lastModified,
+      });
+      setUploadSummary(data?.summary || null);
+      setSelectedBatchId(data?.batch_id || null);
+      setUploadRows(Array.isArray(data?.results) ? data.results : []);
+
+      const refreshed = await fetchAgentUploads('assistant', 20);
+      setUploadHistory(Array.isArray(refreshed?.uploads) ? refreshed.uploads : []);
+    } catch (error) {
+      setMessages((prev) => [...prev, { role: 'assistant', content: getChatErrorContent(error), isError: true }]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const onOpenUploadBatch = async (batchId) => {
+    if (loading) return;
+    setLoading(true);
+    try {
+      const data = await fetchAgentUploadDetail('assistant', batchId);
+      const rows = (data?.items || [])
+        .filter((item) => item.status === 'processed')
+        .map((item) => ({
+          row_number: item.row_number,
+          sku: item.sku,
+          output: item.output_payload,
+        }));
+      setUploadRows(rows);
+      setSelectedBatchId(batchId);
+      setUploadSummary({
+        total_records: data?.batch?.total_records || 0,
+        processed_records: data?.batch?.processed_records || 0,
+        failed_records: data?.batch?.failed_records || 0,
+        status: data?.batch?.status || 'unknown',
+      });
+    } catch (error) {
+      setMessages((prev) => [...prev, { role: 'assistant', content: getChatErrorContent(error), isError: true }]);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const triggerHistoryAction = (prompt) => {
     if (loading) return;
@@ -407,6 +506,89 @@ const ChatAgent = () => {
             Search History
           </button>
         </div>
+
+        <div className="chat-sku-history-wrap" style={{ marginTop: 8, flexWrap: 'wrap' }}>
+          <span className="chat-sku-history-label">Upload for AI Assistant</span>
+          <input
+            className="chat-sku-history-input"
+            type="file"
+            accept=".csv,.xlsx,.xls"
+            onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
+            disabled={loading}
+          />
+          <button
+            className="chat-history-search-btn"
+            onClick={onProcessUpload}
+            disabled={loading || !uploadFile}
+          >
+            {loading ? 'Processing...' : 'Upload & Process'}
+          </button>
+        </div>
+
+        {uploadSummary && (
+          <div style={{ marginTop: 10, background: '#fff', border: '1px solid #e2e8f0', borderRadius: 10, padding: '10px 12px', fontSize: '0.82rem', color: '#1e293b' }}>
+            <strong>Batch {selectedBatchId ?? '-'}</strong> | Total: {uploadSummary.total_records ?? 0} | Processed: {uploadSummary.processed_records ?? 0} | Failed: {uploadSummary.failed_records ?? 0} | Status: {uploadSummary.status || 'unknown'}
+          </div>
+        )}
+
+        {uploadHistory.length > 0 && (
+          <div style={{ marginTop: 10, overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.8rem', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 10 }}>
+              <thead>
+                <tr>
+                  <th style={{ padding: 8, textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>Batch</th>
+                  <th style={{ padding: 8, textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>File</th>
+                  <th style={{ padding: 8, textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>Status</th>
+                  <th style={{ padding: 8, textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>Processed</th>
+                  <th style={{ padding: 8, textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>Failed</th>
+                  <th style={{ padding: 8, textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {uploadHistory.map((row) => (
+                  <tr key={row.id}>
+                    <td style={{ padding: 8, borderBottom: '1px solid #f1f5f9' }}>{row.id}</td>
+                    <td style={{ padding: 8, borderBottom: '1px solid #f1f5f9' }}>{row.file_name || 'Not Available'}</td>
+                    <td style={{ padding: 8, borderBottom: '1px solid #f1f5f9' }}>{row.status || 'Not Available'}</td>
+                    <td style={{ padding: 8, borderBottom: '1px solid #f1f5f9' }}>{row.processed_records ?? 0}</td>
+                    <td style={{ padding: 8, borderBottom: '1px solid #f1f5f9' }}>{row.failed_records ?? 0}</td>
+                    <td style={{ padding: 8, borderBottom: '1px solid #f1f5f9' }}>
+                      <button className="chat-history-btn" onClick={() => onOpenUploadBatch(row.id)} disabled={loading}>Open</button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {uploadRows.length > 0 && (
+          <div style={{ marginTop: 10, overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.8rem', background: '#fff', border: '1px solid #e2e8f0', borderRadius: 10 }}>
+              <thead>
+                <tr>
+                  <th style={{ padding: 8, textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>Row</th>
+                  <th style={{ padding: 8, textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>SKU</th>
+                  <th style={{ padding: 8, textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>Type</th>
+                  <th style={{ padding: 8, textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>Recommendation</th>
+                </tr>
+              </thead>
+              <tbody>
+                {uploadRows.map((row) => {
+                  const assistant = row?.output?.assistant || {};
+                  return (
+                    <tr key={`${row.row_number}-${row.sku || 'sku'}`}>
+                      <td style={{ padding: 8, borderBottom: '1px solid #f1f5f9' }}>{row.row_number}</td>
+                      <td style={{ padding: 8, borderBottom: '1px solid #f1f5f9' }}>{row.sku || 'Not Available'}</td>
+                      <td style={{ padding: 8, borderBottom: '1px solid #f1f5f9' }}>{assistant.type || 'Not Available'}</td>
+                      <td style={{ padding: 8, borderBottom: '1px solid #f1f5f9' }}>{assistant.reply || 'Not Available'}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* Messages area */}

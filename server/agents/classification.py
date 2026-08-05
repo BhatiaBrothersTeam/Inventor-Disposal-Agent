@@ -32,15 +32,19 @@ def _parse_float(value: Any) -> float:
 
 
 def _age_bucket(age_days: int) -> str:
+    if age_days >= 1825:
+        return "5+ Years"
     if age_days >= 1461:
-        return "1461d+"
+        return "4 Years"
+    if age_days >= 1096:
+        return "3 Years"
     if age_days >= 731:
-        return "731-1460d"
+        return "2 Years"
     if age_days >= 366:
-        return "366-730d"
+        return "1 Year"
     if age_days >= 181:
-        return "181-365d"
-    return "0-180d"
+        return "6 Months"
+    return "3 Months"
 
 
 def _priority_score(age_days: int, value_at_risk: float, monthly_velocity: float) -> float:
