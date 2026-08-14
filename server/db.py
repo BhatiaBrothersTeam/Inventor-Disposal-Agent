@@ -164,3 +164,42 @@ def extract_json(text: str) -> dict[str, Any]:
     if start == -1:
         raise ValueError(f"No JSON object found in LLM response: {text[:300]}")
     return json.loads(text[start:end])
+
+
+def safe_pg_date_expr(column_name: str) -> str:
+    column_text = f"BTRIM(COALESCE({column_name}::text, ''))"
+    normalized_mdy = (
+        f"LPAD(SPLIT_PART({column_text}, '/', 1), 2, '0') || '/' || "
+        f"LPAD(SPLIT_PART({column_text}, '/', 2), 2, '0') || '/' || "
+        f"SPLIT_PART({column_text}, '/', 3)"
+    )
+    normalized_dmy = (
+        f"LPAD(SPLIT_PART({column_text}, '/', 1), 2, '0') || '/' || "
+        f"LPAD(SPLIT_PART({column_text}, '/', 2), 2, '0') || '/' || "
+        f"SPLIT_PART({column_text}, '/', 3)"
+    )
+    return f"""
+    CASE
+        WHEN {column_text} = '' THEN NULL
+        WHEN {column_text} ~ '^\\d{{4}}-\\d{{2}}-\\d{{2}}$'
+            AND TO_CHAR(TO_DATE({column_text}, 'YYYY-MM-DD'), 'YYYY-MM-DD') = {column_text}
+            THEN TO_DATE({column_text}, 'YYYY-MM-DD')
+        WHEN {column_text} ~ '^\\d{{1,2}}/\\d{{1,2}}/\\d{{4}}$' THEN
+            CASE
+                WHEN SPLIT_PART({column_text}, '/', 1)::int > 12
+                    AND TO_CHAR(TO_DATE({column_text}, 'DD/MM/YYYY'), 'DD/MM/YYYY') = {normalized_dmy}
+                    THEN TO_DATE({column_text}, 'DD/MM/YYYY')
+                WHEN SPLIT_PART({column_text}, '/', 2)::int > 12
+                    AND TO_CHAR(TO_DATE({column_text}, 'MM/DD/YYYY'), 'MM/DD/YYYY') = {normalized_mdy}
+                    THEN TO_DATE({column_text}, 'MM/DD/YYYY')
+                WHEN TO_CHAR(TO_DATE({column_text}, 'MM/DD/YYYY'), 'MM/DD/YYYY') = {normalized_mdy}
+                    THEN TO_DATE({column_text}, 'MM/DD/YYYY')
+                WHEN TO_CHAR(TO_DATE({column_text}, 'DD/MM/YYYY'), 'DD/MM/YYYY') = {normalized_dmy}
+                    THEN TO_DATE({column_text}, 'DD/MM/YYYY')
+                ELSE NULL
+            END
+        WHEN {column_text} ~ '^\\d{{5}}(?:\\.\\d+)?$'
+            THEN DATE '1899-12-30' + FLOOR(({column_text})::numeric)::int
+        ELSE NULL
+    END
+    """

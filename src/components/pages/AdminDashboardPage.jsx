@@ -184,6 +184,35 @@ const AdminDashboardPage = () => {
     }));
   };
 
+  const setAllPermissions = (value) => {
+    setForm((prev) => ({
+      ...prev,
+      permissions: prev.permissions.map((row) => {
+        const updatedRow = { ...row };
+        ACTIONS.forEach((action) => {
+          updatedRow[action.key] = value;
+        });
+        return updatedRow;
+      }),
+    }));
+  };
+
+  const setPermissionColumn = (actionKey, value) => {
+    setForm((prev) => ({
+      ...prev,
+      permissions: prev.permissions.map((row) => ({
+        ...row,
+        [actionKey]: value,
+      })),
+    }));
+  };
+
+  const isAllPermissionsSelected =
+    form.permissions.length > 0 && form.permissions.every((row) => ACTIONS.every((action) => Boolean(row[action.key])));
+
+  const isPermissionColumnSelected = (actionKey) =>
+    form.permissions.length > 0 && form.permissions.every((row) => Boolean(row[actionKey]));
+
   const handleSaveUser = async (event) => {
     event.preventDefault();
     setFormError('');
@@ -478,9 +507,27 @@ const AdminDashboardPage = () => {
                 <table className="admin-table permission-table">
                   <thead>
                     <tr>
-                      <th>Module</th>
+                      <th>
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={isAllPermissionsSelected}
+                            onChange={(e) => setAllPermissions(e.target.checked)}
+                          />
+                          Module
+                        </label>
+                      </th>
                       {ACTIONS.map((action) => (
-                        <th key={action.key}>{action.label}</th>
+                        <th key={action.key}>
+                          <label className="checkbox-row">
+                            <input
+                              type="checkbox"
+                              checked={isPermissionColumnSelected(action.key)}
+                              onChange={(e) => setPermissionColumn(action.key, e.target.checked)}
+                            />
+                            {action.label}
+                          </label>
+                        </th>
                       ))}
                     </tr>
                   </thead>

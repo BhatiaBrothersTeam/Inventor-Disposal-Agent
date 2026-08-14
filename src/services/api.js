@@ -536,8 +536,8 @@ export const classifyUploadInventory = async (fileName, records, fileDetails = {
   });
 
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || 'Upload classification failed');
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Upload classification failed'));
   }
   return res.json();
 }
@@ -552,8 +552,8 @@ export const fetchClassificationUploads = async (limit = 20) => {
   });
 
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || 'Failed to fetch classification uploads');
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Failed to fetch classification uploads'));
   }
   return res.json();
 }
@@ -566,8 +566,8 @@ export const fetchClassificationUploadDetail = async (batchId) => {
   });
 
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || 'Failed to fetch classification upload detail');
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Failed to fetch classification upload detail'));
   }
   return res.json();
 }
@@ -584,8 +584,8 @@ export const processAgentUpload = async (agentName, fileName, records, fileDetai
   });
 
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || 'Agent upload processing failed');
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Agent upload processing failed'));
   }
   return res.json();
 }
@@ -598,8 +598,8 @@ export const fetchAgentUploads = async (agentName, limit = 20) => {
   });
 
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || 'Failed to fetch agent uploads');
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Failed to fetch agent uploads'));
   }
   return res.json();
 }
@@ -610,8 +610,8 @@ export const fetchAgentUploadDetail = async (agentName, batchId) => {
   });
 
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || 'Failed to fetch agent upload detail');
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Failed to fetch agent upload detail'));
   }
   return res.json();
 }

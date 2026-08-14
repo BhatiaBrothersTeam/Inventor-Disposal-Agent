@@ -8,6 +8,8 @@ import {
   generateStrategy,
   processAgentUpload,
 } from '../../services/api';
+import { downloadAgentTemplateCsv, validateAgentUploadRecords } from '../../utils/agentUploadTemplates';
+import { downloadExcelFromRows, downloadPdfFromRows } from '../../utils/agentExport';
 import './AgentPages.css';
 
 const ExecutionPage = () => {
@@ -96,8 +98,9 @@ const ExecutionPage = () => {
 
     try {
       const records = await parseUploadFile(uploadFile);
-      if (!records.length) {
-        setError('No rows found in uploaded file.');
+      const validation = validateAgentUploadRecords(records, 'execution');
+      if (!validation.ok) {
+        setError(validation.message || 'Invalid upload template structure.');
         setLoading(false);
         return;
       }
@@ -155,6 +158,72 @@ const ExecutionPage = () => {
 
   const warmLeads = execution?.lead_generation?.warm_leads || [];
 
+  const buildExecutionExportRows = () => {
+    if (uploadRows.length > 0) {
+      return uploadRows.map((row) => {
+        const payload = row.output || {};
+        const cls = payload.classification || {};
+        const stg = payload.strategy || {};
+        const exe = payload.execution || {};
+        return {
+          row_number: row.row_number,
+          sku: row.sku || cls.sku || 'Not Available',
+          tier: cls.classification_tier || 'Not Available',
+          strategy: stg.new_assigned_strategy || stg.strategy || 'Not Available',
+          platforms: (exe?.marketplace_engine?.selected_platforms || []).join(', ') || 'Not Available',
+          next_action: exe?.master_list_updates?.next_action || exe?.timeline || 'Not Available',
+          timeline: exe?.timeline || 'Not Available',
+          escalation: exe?.escalation_trigger || 'Not Available',
+        };
+      });
+    }
+
+    if (classification || strategy || execution) {
+      return [{
+        row_number: 1,
+        sku: classification?.sku || 'Not Available',
+        tier: classification?.classification_tier || 'Not Available',
+        strategy: strategy?.new_assigned_strategy || strategy?.strategy || 'Not Available',
+        platforms: platforms.join(', ') || 'Not Available',
+        next_action: execution?.master_list_updates?.next_action || execution?.timeline || 'Not Available',
+        timeline: execution?.timeline || 'Not Available',
+        escalation: execution?.escalation_trigger || 'Not Available',
+      }];
+    }
+
+    return [];
+  };
+
+  const onExportExcel = () => {
+    const rows = buildExecutionExportRows();
+    if (!rows.length) return;
+    downloadExcelFromRows('execution-agent-report.xlsx', rows, [
+      { header: 'Row', key: 'row_number' },
+      { header: 'SKU', key: 'sku' },
+      { header: 'Tier', key: 'tier' },
+      { header: 'Strategy', key: 'strategy' },
+      { header: 'Platforms', key: 'platforms' },
+      { header: 'Next Action', key: 'next_action' },
+      { header: 'Timeline', key: 'timeline' },
+      { header: 'Escalation', key: 'escalation' },
+    ]);
+  };
+
+  const onExportPdf = () => {
+    const rows = buildExecutionExportRows();
+    if (!rows.length) return;
+    downloadPdfFromRows('execution-agent-report.pdf', 'Execution Agent Report', rows, [
+      { header: 'Row', key: 'row_number' },
+      { header: 'SKU', key: 'sku' },
+      { header: 'Tier', key: 'tier' },
+      { header: 'Strategy', key: 'strategy' },
+      { header: 'Platforms', key: 'platforms' },
+      { header: 'Next Action', key: 'next_action' },
+      { header: 'Timeline', key: 'timeline' },
+      { header: 'Escalation', key: 'escalation' },
+    ]);
+  };
+
   return (
     <div className="agent-page">
       <div className="agent-header">
@@ -191,6 +260,13 @@ const ExecutionPage = () => {
           />
           <button className="agent-button" onClick={onProcessUpload} disabled={loading || !uploadFile}>
             {loading ? 'Processing…' : 'Upload & Generate Execution'}
+          </button>
+          <button
+            className="agent-button agent-button--secondary"
+            onClick={() => downloadAgentTemplateCsv('execution')}
+            disabled={loading}
+          >
+            Download Template
           </button>
         </div>
         {uploadHistory.length > 0 && (
@@ -234,6 +310,15 @@ const ExecutionPage = () => {
           <div className="agent-output-card"><h3>Processed</h3><div className="agent-summary-value">{uploadSummary.processed_records ?? 0}</div></div>
           <div className="agent-output-card"><h3>Failed</h3><div className="agent-summary-value">{uploadSummary.failed_records ?? 0}</div></div>
           <div className="agent-output-card"><h3>Status</h3><div className="agent-summary-value">{uploadSummary.status || 'unknown'}</div></div>
+        </div>
+      )}
+
+      {(uploadRows.length > 0 || classification || strategy || execution) && (
+        <div className="agent-table-toolbar" style={{ marginTop: 12 }}>
+          <div className="agent-export-actions">
+            <button className="agent-button agent-button--secondary" onClick={onExportExcel}>Export Excel</button>
+            <button className="agent-button agent-button--secondary" onClick={onExportPdf}>Export PDF</button>
+          </div>
         </div>
       )}
 

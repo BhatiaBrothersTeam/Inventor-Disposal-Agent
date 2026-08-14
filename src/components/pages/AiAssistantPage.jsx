@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import * as XLSX from 'xlsx';
 import { askAssistant, fetchAgentUploadDetail, fetchAgentUploads, processAgentUpload } from '../../services/api';
+import { downloadAgentTemplateCsv, validateAgentUploadRecords } from '../../utils/agentUploadTemplates';
+import { downloadExcelFromRows, downloadPdfFromRows } from '../../utils/agentExport';
 import './AgentPages.css';
 
 const AiAssistantPage = () => {
@@ -93,8 +95,9 @@ const AiAssistantPage = () => {
 
     try {
       const records = await parseUploadFile(uploadFile);
-      if (!records.length) {
-        setError('No rows found in uploaded file.');
+      const validation = validateAgentUploadRecords(records, 'assistant');
+      if (!validation.ok) {
+        setError(validation.message || 'Invalid upload template structure.');
         setLoading(false);
         return;
       }
@@ -143,6 +146,53 @@ const AiAssistantPage = () => {
     }
   };
 
+  const buildAssistantExportRows = () => {
+    if (uploadRows.length > 0) {
+      return uploadRows.map((row) => {
+        const assistant = row?.output?.assistant || {};
+        return {
+          row_number: row.row_number,
+          sku: row.sku || 'Not Available',
+          assistant_type: assistant.type || 'Not Available',
+          recommendation: assistant.reply || 'Not Available',
+        };
+      });
+    }
+
+    if (messages.length > 0) {
+      return messages.map((msg, index) => ({
+        row_number: index + 1,
+        sku: '',
+        assistant_type: msg.role,
+        recommendation: msg.content || '',
+      }));
+    }
+
+    return [];
+  };
+
+  const onExportExcel = () => {
+    const rows = buildAssistantExportRows();
+    if (!rows.length) return;
+    downloadExcelFromRows('assistant-agent-report.xlsx', rows, [
+      { header: 'Row', key: 'row_number' },
+      { header: 'SKU', key: 'sku' },
+      { header: 'Type', key: 'assistant_type' },
+      { header: 'Recommendation', key: 'recommendation' },
+    ]);
+  };
+
+  const onExportPdf = () => {
+    const rows = buildAssistantExportRows();
+    if (!rows.length) return;
+    downloadPdfFromRows('assistant-agent-report.pdf', 'AI Assistant Report', rows, [
+      { header: 'Row', key: 'row_number' },
+      { header: 'SKU', key: 'sku' },
+      { header: 'Type', key: 'assistant_type' },
+      { header: 'Recommendation', key: 'recommendation' },
+    ]);
+  };
+
   return (
     <div className="agent-page">
       <div className="agent-header">
@@ -177,6 +227,13 @@ const AiAssistantPage = () => {
           />
           <button className="agent-button" onClick={onProcessUpload} disabled={loading || !uploadFile}>
             {loading ? 'Processing…' : 'Upload & Process'}
+          </button>
+          <button
+            className="agent-button agent-button--secondary"
+            onClick={() => downloadAgentTemplateCsv('assistant')}
+            disabled={loading}
+          >
+            Download Template
           </button>
         </div>
 
@@ -221,6 +278,15 @@ const AiAssistantPage = () => {
           <div className="agent-output-card"><h3>Processed</h3><div className="agent-summary-value">{uploadSummary.processed_records ?? 0}</div></div>
           <div className="agent-output-card"><h3>Failed</h3><div className="agent-summary-value">{uploadSummary.failed_records ?? 0}</div></div>
           <div className="agent-output-card"><h3>Status</h3><div className="agent-summary-value">{uploadSummary.status || 'unknown'}</div></div>
+        </div>
+      )}
+
+      {(uploadRows.length > 0 || messages.length > 0) && (
+        <div className="agent-table-toolbar" style={{ marginTop: 12 }}>
+          <div className="agent-export-actions">
+            <button className="agent-button agent-button--secondary" onClick={onExportExcel}>Export Excel</button>
+            <button className="agent-button agent-button--secondary" onClick={onExportPdf}>Export PDF</button>
+          </div>
         </div>
       )}
 

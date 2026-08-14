@@ -9,9 +9,9 @@ from datetime import date
 from typing import Any
 
 try:
-    from ..db import extract_json, get_llm_model, get_openai, run_query
+    from ..db import extract_json, get_llm_model, get_openai, run_query, safe_pg_date_expr
 except ImportError:
-    from db import extract_json, get_llm_model, get_openai, run_query
+    from db import extract_json, get_llm_model, get_openai, run_query, safe_pg_date_expr
 
 # ---------------------------------------------------------------------------
 # Configuration / thresholds (fallback values when DB data is unavailable)
@@ -132,16 +132,23 @@ def _determine_tier(
 def _classify_inventory_item(item: dict[str, Any], *, exact_match_found: bool = True) -> dict[str, Any]:
     today = date.today()
     item_code = str(item.get("item") or item.get("inventory_number") or "").strip()
+    sales_date_expr = safe_pg_date_expr("sales_date")
 
     sales = run_query(
-        """
+        f"""
+        WITH sales_source AS (
+            SELECT
+                {sales_date_expr} AS parsed_sales_date,
+                qty
+            FROM sales_data
+            WHERE item ILIKE %s
+        )
         SELECT
             COUNT(*) AS transaction_count,
             SUM(COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(qty,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC) AS total_qty_sold,
-            MAX(sales_date) AS last_sale_date,
-            MIN(sales_date) AS first_sale_date
-        FROM sales_data
-        WHERE item ILIKE %s
+            MAX(parsed_sales_date) AS last_sale_date,
+            MIN(parsed_sales_date) AS first_sale_date
+        FROM sales_source
         """,
         [f"%{item_code}%"],
     )

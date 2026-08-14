@@ -9,6 +9,8 @@ import {
   fetchClassificationUploads,
   fetchFilterOptions,
 } from '../../services/api';
+import { downloadAgentTemplateCsv, validateAgentUploadRecords } from '../../utils/agentUploadTemplates';
+import { downloadExcelFromRows, downloadPdfFromRows } from '../../utils/agentExport';
 import './AgentPages.css';
 
 const TIER_COLOR = {
@@ -77,40 +79,6 @@ const calcTierCounts = (rows) => {
     if (counts[tier] !== undefined) counts[tier] += 1;
   });
   return counts;
-};
-
-const downloadCsv = (filename, rows) => {
-  const header = [
-    'SKU',
-    'Brand',
-    'Division',
-    'Classification Tier',
-    'Age Bucket',
-    'Priority Score',
-    'Stock Value',
-  ];
-  const csvRows = rows.map((row) => [
-    row?.sku || row?.item || '',
-    row?.brand || row?.agency_brand || '',
-    row?.division || row?.subsidiary || '',
-    getTier(row),
-    getAgeBucket(row),
-    getPriority(row),
-    getStockValue(row),
-  ]);
-  const content = [header, ...csvRows]
-    .map((line) => line.map((v) => `"${String(v).replaceAll('"', '""')}"`).join(','))
-    .join('\n');
-
-  const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
 };
 
 const ClassificationPage = () => {
@@ -269,8 +237,9 @@ const ClassificationPage = () => {
 
     try {
       const records = await parseUploadFile(uploadFile);
-      if (!records.length) {
-        setError('No rows found in uploaded file.');
+      const validation = validateAgentUploadRecords(records, 'classification');
+      if (!validation.ok) {
+        setError(validation.message || 'Invalid upload template structure.');
         setLoading(false);
         return;
       }
@@ -387,11 +356,50 @@ const ClassificationPage = () => {
   }, [mode, result, rows]);
 
   const onExportExcel = () => {
-    downloadCsv(`${mode}-classification.csv`, filteredRows);
+    const rows = filteredRows.map((row) => ({
+      sku: row?.sku || row?.item || '',
+      brand: row?.brand || row?.agency_brand || '',
+      division: row?.division || row?.subsidiary || '',
+      classification_tier: getTier(row),
+      age_bucket: getAgeBucket(row),
+      priority_score: getPriority(row),
+      stock_value: getStockValue(row),
+    }));
+    downloadExcelFromRows(`${mode}-classification-report.xlsx`, rows, [
+      { header: 'SKU', key: 'sku' },
+      { header: 'Brand', key: 'brand' },
+      { header: 'Division', key: 'division' },
+      { header: 'Classification Tier', key: 'classification_tier' },
+      { header: 'Age Bucket', key: 'age_bucket' },
+      { header: 'Priority Score', key: 'priority_score' },
+      { header: 'Stock Value', key: 'stock_value' },
+    ]);
   };
 
   const onExportPdf = () => {
-    window.print();
+    const rows = filteredRows.map((row) => ({
+      sku: row?.sku || row?.item || '',
+      brand: row?.brand || row?.agency_brand || '',
+      division: row?.division || row?.subsidiary || '',
+      classification_tier: getTier(row),
+      age_bucket: getAgeBucket(row),
+      priority_score: getPriority(row),
+      stock_value: formatCurrency(getStockValue(row)),
+    }));
+    downloadPdfFromRows(
+      `${mode}-classification-report.pdf`,
+      `Classification Report (${mode.toUpperCase()})`,
+      rows,
+      [
+        { header: 'SKU', key: 'sku' },
+        { header: 'Brand', key: 'brand' },
+        { header: 'Division', key: 'division' },
+        { header: 'Classification Tier', key: 'classification_tier' },
+        { header: 'Age Bucket', key: 'age_bucket' },
+        { header: 'Priority Score', key: 'priority_score' },
+        { header: 'Stock Value', key: 'stock_value' },
+      ],
+    );
   };
 
   const hasListOutput = mode !== MODE.SKU && rows.length > 0;
@@ -511,6 +519,13 @@ const ClassificationPage = () => {
               />
               <button className="agent-button" onClick={onClassifyUpload} disabled={loading || !uploadFile}>
                 {loading ? 'Processing…' : 'Upload & Classify'}
+              </button>
+              <button
+                className="agent-button agent-button--secondary"
+                onClick={() => downloadAgentTemplateCsv('classification')}
+                disabled={loading}
+              >
+                Download Template
               </button>
             </div>
             {uploadHistory.length > 0 && (

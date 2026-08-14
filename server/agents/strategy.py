@@ -17,13 +17,14 @@ Compatibility fields are still emitted for the existing API and database writes.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
 try:
-    from ..db import run_query
+    from ..db import extract_json, get_llm_model, get_openai, run_query, safe_pg_date_expr
 except ImportError:
-    from db import run_query
+    from db import extract_json, get_llm_model, get_openai, run_query, safe_pg_date_expr
 
 _STRATEGY_OPTIONS = [
     "Direct Buyer",
@@ -73,6 +74,84 @@ _MARKETPLACE_MAP = {
     "Liquidation": ["Abraa.com", "Auction Platform"],
 }
 
+_CANONICAL_STRATEGIES = {
+        "DIRECT_BUYER",
+        "EXPORTER",
+        "MARKETPLACE",
+        "AUCTION",
+        "SCRAP",
+        "BUNDLE",
+        "HOLD_INVENTORY",
+        "INTERNAL_TRANSFER",
+        "LIQUIDATION",
+}
+
+_TITLE_TO_CANONICAL = {
+        "Direct Buyer": "DIRECT_BUYER",
+        "Exporter": "EXPORTER",
+        "Marketplace": "MARKETPLACE",
+        "Auction": "AUCTION",
+        "Scrap": "SCRAP",
+        "Bundle": "BUNDLE",
+        "Hold Inventory": "HOLD_INVENTORY",
+        "Internal Transfer": "INTERNAL_TRANSFER",
+        "Liquidation": "LIQUIDATION",
+}
+
+_CANONICAL_TO_TITLE = {v: k for k, v in _TITLE_TO_CANONICAL.items()}
+
+_PROMPT_OUTPUT_TEMPLATE = {
+        "primary_strategy": "",
+        "secondary_strategies": [],
+        "reason": "",
+        "confidence_score": 0,
+        "risk_level": "LOW | MEDIUM | HIGH",
+        "risk_score": 0,
+        "discount_band": {
+            "min_pct": 0,
+            "max_pct": 0,
+        },
+        "urgency": "LOW | MEDIUM | HIGH | CRITICAL",
+        "escalation_target": "",
+        "recommended_marketplaces": [],
+        "target_segments": [],
+        "next_actions": [],
+        "approval_required": True,
+        "missing_data": [],
+        "warnings": [],
+        "csv_row": {
+            "sku_number": "",
+            "product_description": "",
+            "classification": "",
+            "priority_score": 0,
+            "primary_strategy": "",
+            "confidence_score": 0,
+            "risk_level": "",
+            "risk_score": 0,
+            "discount_min_pct": 0,
+            "discount_max_pct": 0,
+            "urgency": "",
+            "approval_required": True,
+            "escalation_target": "",
+        },
+        "pdf_report": {
+            "title": "TPC FZE Inventory Disposal Strategy Report",
+            "executive_summary": "",
+            "sku_details": {},
+            "classification_summary": "",
+            "priority_summary": "",
+            "recommended_strategy": "",
+            "strategy_reasoning": "",
+            "risk_assessment": "",
+            "pricing_guidance": "",
+            "recommended_marketplaces": [],
+            "target_segments": [],
+            "commercial_guardrails": [],
+            "next_actions": [],
+            "approval_status": "",
+        },
+}
+
 
 def _parse_float(value: Any, default: float = 0.0) -> float:
     text = re.sub(r"[^0-9.\-]", "", str(value or "")).strip()
@@ -105,6 +184,304 @@ def _parse_percent_band(text: str) -> tuple[int, int]:
     if len(nums) == 1:
         return nums[0], nums[0]
     return 0, 0
+
+
+def _clamp_int(value: Any, low: int, high: int, default: int) -> int:
+    try:
+        n = int(round(float(value)))
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, n))
+
+
+def _coerce_confidence_ratio(value: Any, default: float = 0.0) -> float:
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return default
+    if n > 1.0:
+        n = n / 100.0
+    return max(0.0, min(1.0, n))
+
+
+def _to_canonical_strategy(value: Any, default_value: str = "MARKETPLACE") -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return default_value
+    upper = raw.upper()
+    if upper in _CANONICAL_STRATEGIES:
+        return upper
+
+    title_normalized = " ".join(part.capitalize() for part in re.split(r"[_\s]+", raw) if part)
+    if title_normalized in _TITLE_TO_CANONICAL:
+        return _TITLE_TO_CANONICAL[title_normalized]
+    return default_value
+
+
+def _safe_list_strings(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
+def _required_input_gaps(payload: dict[str, Any], inputs: dict[str, Any]) -> list[str]:
+    missing: list[str] = []
+    checks = {
+        "demand_signal": inputs.get("demand"),
+        "stock_condition": inputs.get("condition"),
+        "age_days": inputs.get("age_days"),
+        "market_trend": inputs.get("market_trend"),
+        "storage_cost": inputs.get("storage_cost"),
+        "margin": inputs.get("margin"),
+        "competitor_demand": inputs.get("competitor_demand"),
+        "customer_history": inputs.get("customer_history"),
+        "available_quantity": inputs.get("on_hand"),
+        "classification": payload.get("classification_tier"),
+        "priority_score": payload.get("priority_score"),
+    }
+    for key, value in checks.items():
+        if value in (None, "", [], {}):
+            missing.append(key)
+    return missing
+
+
+def _strategy_prompt(payload: dict[str, Any], inputs: dict[str, Any]) -> tuple[str, str]:
+    system_prompt = """You are the TPC FZE Inventory Disposal Strategy Agent.
+
+Analyze the verified SKU data and recommend one disposal strategy using only these allowed values:
+
+DIRECT_BUYER, EXPORTER, MARKETPLACE, AUCTION, SCRAP, BUNDLE, HOLD_INVENTORY, INTERNAL_TRANSFER, LIQUIDATION.
+
+Consider:
+- Demand signal
+- Stock condition
+- Age in days
+- Market trend
+- Storage cost
+- Margin
+- Competitor demand
+- Customer history
+- Available quantity
+- Classification
+- Priority score
+
+Rules:
+- Do not invent buyers, prices, demand, approvals, stock condition, or availability.
+- Default commercial term is EXW Dubai or EXW Jebel Ali.
+- Do not recommend releasing goods before payment confirmation.
+- Pricing below cost requires Division Head and Finance approval.
+- Export sales require advance payment or confirmed LC unless otherwise approved.
+- SCRAP, AUCTION, and LIQUIDATION always require human approval.
+- If important data is missing or confidence is below 0.70, require manual review.
+
+Return valid JSON only.
+
+The output must include data suitable for:
+1. Saving to PostgreSQL.
+2. Generating a downloadable CSV report.
+3. Generating a professional downloadable PDF report.
+"""
+
+    verified_data = {
+        "sku": payload.get("sku") or payload.get("inventory_number") or payload.get("item") or inputs.get("sku"),
+        "display_name": payload.get("display_name") or payload.get("item_name") or inputs.get("display_name"),
+        "classification_tier": payload.get("classification_tier"),
+        "priority_score": payload.get("priority_score"),
+        "demand_signal": inputs.get("demand"),
+        "stock_condition": inputs.get("condition"),
+        "age_days": inputs.get("age_days"),
+        "market_trend": inputs.get("market_trend"),
+        "storage_cost": inputs.get("storage_cost"),
+        "margin": inputs.get("margin"),
+        "competitor_demand": inputs.get("competitor_demand"),
+        "customer_history": inputs.get("customer_history"),
+        "available_quantity": inputs.get("on_hand"),
+        "historical_sales": inputs.get("historical_sales"),
+        "subsidiary": inputs.get("subsidiary"),
+    }
+
+    user_prompt = (
+        "Use this exact JSON structure and return JSON only:\n"
+        f"{json.dumps(_PROMPT_OUTPUT_TEMPLATE, ensure_ascii=True)}\n\n"
+        "For the PDF, format the report with these sections:\n"
+        "Title\nSKU Details\nClassification and Priority\nRecommended Strategy\nReasoning\n"
+        "Risk Assessment\nDiscount Band\nRecommended Marketplaces\nTarget Buyer Segments\n"
+        "Commercial Guardrails\nNext Actions\nApproval Requirement\n\n"
+        "Verified SKU data:\n"
+        f"{json.dumps(verified_data, ensure_ascii=True)}"
+    )
+    return system_prompt, user_prompt
+
+
+def _build_structured_strategy_with_prompt(payload: dict[str, Any], inputs: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
+    missing_data = _required_input_gaps(payload, inputs)
+
+    system_prompt, user_prompt = _strategy_prompt(payload, inputs)
+    response = get_openai().chat.completions.create(
+        model=get_llm_model(),
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.1,
+    )
+    parsed = extract_json(response.choices[0].message.content)
+    if isinstance(parsed, list):
+        parsed = parsed[0] if parsed else {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+
+    fallback_canonical = _to_canonical_strategy(base.get("strategy"), "MARKETPLACE")
+    primary_strategy = _to_canonical_strategy(parsed.get("primary_strategy"), fallback_canonical)
+    secondary_strategies = [
+        _to_canonical_strategy(item, "MARKETPLACE")
+        for item in _safe_list_strings(parsed.get("secondary_strategies"))
+    ]
+
+    confidence_ratio = _coerce_confidence_ratio(parsed.get("confidence_score"), (base.get("confidence") or 0) / 100.0)
+    risk_level = str(parsed.get("risk_level") or base.get("risk") or "MEDIUM").upper()
+    if risk_level not in {"LOW", "MEDIUM", "HIGH"}:
+        risk_level = "MEDIUM"
+    risk_score = _clamp_int(parsed.get("risk_score"), 0, 100, int(base.get("risk_score") or 50))
+
+    discount_band = parsed.get("discount_band") if isinstance(parsed.get("discount_band"), dict) else {}
+    min_pct = _clamp_int(discount_band.get("min_pct"), 0, 100, int((base.get("discount_range") or {}).get("min_percent") or 0))
+    max_pct = _clamp_int(discount_band.get("max_pct"), 0, 100, int((base.get("discount_range") or {}).get("max_percent") or 0))
+    if min_pct > max_pct:
+        min_pct, max_pct = max_pct, min_pct
+
+    urgency = str(parsed.get("urgency") or base.get("urgency") or "MEDIUM").upper()
+    if urgency not in {"LOW", "MEDIUM", "HIGH", "CRITICAL"}:
+        urgency = "MEDIUM"
+
+    escalation_target = str(parsed.get("escalation_target") or base.get("escalation") or "Sales Manager").strip() or "Sales Manager"
+    reason = str(parsed.get("reason") or base.get("reason") or "Strategy selected based on available demand and risk signals.").strip()
+    recommended_marketplaces = _safe_list_strings(parsed.get("recommended_marketplaces")) or list(base.get("new_marketplaces") or [])
+    target_segments = _safe_list_strings(parsed.get("target_segments"))
+    next_actions = _safe_list_strings(parsed.get("next_actions")) or list(base.get("action_steps") or [])
+
+    warnings = _safe_list_strings(parsed.get("warnings"))
+    if confidence_ratio < 0.70 or missing_data:
+        if "Manual review required due to missing inputs or low confidence." not in warnings:
+            warnings.append("Manual review required due to missing inputs or low confidence.")
+
+    approval_required = bool(parsed.get("approval_required", False))
+    if primary_strategy in {"SCRAP", "AUCTION", "LIQUIDATION"}:
+        approval_required = True
+    if confidence_ratio < 0.70 or missing_data:
+        approval_required = True
+
+    csv_row = parsed.get("csv_row") if isinstance(parsed.get("csv_row"), dict) else {}
+    csv_row_out = {
+        "sku_number": str(csv_row.get("sku_number") or payload.get("sku") or payload.get("inventory_number") or payload.get("item") or inputs.get("sku") or ""),
+        "product_description": str(csv_row.get("product_description") or payload.get("display_name") or payload.get("item_name") or inputs.get("display_name") or ""),
+        "classification": str(csv_row.get("classification") or payload.get("classification_tier") or ""),
+        "priority_score": float(csv_row.get("priority_score") or payload.get("priority_score") or 0),
+        "primary_strategy": primary_strategy,
+        "confidence_score": round(confidence_ratio, 4),
+        "risk_level": risk_level,
+        "risk_score": risk_score,
+        "discount_min_pct": min_pct,
+        "discount_max_pct": max_pct,
+        "urgency": urgency,
+        "approval_required": approval_required,
+        "escalation_target": escalation_target,
+    }
+
+    pdf_report = parsed.get("pdf_report") if isinstance(parsed.get("pdf_report"), dict) else {}
+    pdf_report_out = {
+        "title": str(pdf_report.get("title") or "TPC FZE Inventory Disposal Strategy Report"),
+        "executive_summary": str(pdf_report.get("executive_summary") or reason),
+        "sku_details": pdf_report.get("sku_details") if isinstance(pdf_report.get("sku_details"), dict) else {
+            "sku": csv_row_out["sku_number"],
+            "product_description": csv_row_out["product_description"],
+            "subsidiary": inputs.get("subsidiary"),
+            "available_quantity": inputs.get("on_hand"),
+        },
+        "classification_summary": str(pdf_report.get("classification_summary") or f"Classification: {csv_row_out['classification'] or 'Unknown'}"),
+        "priority_summary": str(pdf_report.get("priority_summary") or f"Priority score: {csv_row_out['priority_score']}"),
+        "recommended_strategy": str(pdf_report.get("recommended_strategy") or primary_strategy),
+        "strategy_reasoning": str(pdf_report.get("strategy_reasoning") or reason),
+        "risk_assessment": str(pdf_report.get("risk_assessment") or f"Risk level {risk_level} with score {risk_score}."),
+        "pricing_guidance": str(pdf_report.get("pricing_guidance") or "Pricing below cost requires Division Head and Finance approval."),
+        "recommended_marketplaces": _safe_list_strings(pdf_report.get("recommended_marketplaces")) or recommended_marketplaces,
+        "target_segments": _safe_list_strings(pdf_report.get("target_segments")) or target_segments,
+        "commercial_guardrails": _safe_list_strings(pdf_report.get("commercial_guardrails")) or [
+            "Default commercial term is EXW Dubai or EXW Jebel Ali.",
+            "Do not release goods before payment confirmation.",
+            "Export sales require advance payment or confirmed LC unless otherwise approved.",
+        ],
+        "next_actions": _safe_list_strings(pdf_report.get("next_actions")) or next_actions,
+        "approval_status": str(pdf_report.get("approval_status") or ("Approval required" if approval_required else "No special approval required")),
+    }
+
+    return {
+        "primary_strategy": primary_strategy,
+        "secondary_strategies": secondary_strategies,
+        "reason": reason,
+        "confidence_score": round(confidence_ratio, 4),
+        "risk_level": risk_level,
+        "risk_score": risk_score,
+        "discount_band": {
+            "min_pct": min_pct,
+            "max_pct": max_pct,
+        },
+        "urgency": urgency,
+        "escalation_target": escalation_target,
+        "recommended_marketplaces": recommended_marketplaces,
+        "target_segments": target_segments,
+        "next_actions": next_actions,
+        "approval_required": approval_required,
+        "missing_data": list(sorted(set(missing_data + _safe_list_strings(parsed.get("missing_data"))))),
+        "warnings": warnings,
+        "csv_row": csv_row_out,
+        "pdf_report": pdf_report_out,
+    }
+
+
+def _merge_prompt_and_legacy(prompt_out: dict[str, Any], base: dict[str, Any], payload: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
+    canonical = _to_canonical_strategy(prompt_out.get("primary_strategy"), _to_canonical_strategy(base.get("strategy")))
+    title_strategy = _CANONICAL_TO_TITLE.get(canonical, "Marketplace")
+    confidence_ratio = _coerce_confidence_ratio(prompt_out.get("confidence_score"), 0.0)
+    risk_level = str(prompt_out.get("risk_level") or "MEDIUM").upper()
+    risk_title = risk_level.capitalize()
+    min_pct = _clamp_int((prompt_out.get("discount_band") or {}).get("min_pct"), 0, 100, 0)
+    max_pct = _clamp_int((prompt_out.get("discount_band") or {}).get("max_pct"), 0, 100, 0)
+    if min_pct > max_pct:
+        min_pct, max_pct = max_pct, min_pct
+
+    out = dict(base)
+    out.update(prompt_out)
+    out.update({
+        "sku": inputs.get("sku") or payload.get("sku") or payload.get("inventory_number") or payload.get("item") or "",
+        "item_name": inputs.get("display_name") or payload.get("display_name") or payload.get("item_name") or "",
+        "strategy": title_strategy,
+        "Strategy": title_strategy,
+        "reason": str(prompt_out.get("reason") or base.get("reason") or ""),
+        "Reason": str(prompt_out.get("reason") or base.get("reason") or ""),
+        "confidence": _clamp_int(round(confidence_ratio * 100), 0, 100, int(base.get("confidence") or 0)),
+        "Confidence": _clamp_int(round(confidence_ratio * 100), 0, 100, int(base.get("confidence") or 0)),
+        "risk": risk_title,
+        "Risk": risk_title,
+        "risk_score": _clamp_int(prompt_out.get("risk_score"), 0, 100, int(base.get("risk_score") or 0)),
+        "new_assigned_strategy": title_strategy,
+        "legacy_assigned_strategy": _LEGACY_STRATEGY_MAP.get(title_strategy, "Marketplace Sale"),
+        "new_target_segment": (prompt_out.get("target_segments") or [base.get("new_target_segment") or _TARGET_SEGMENT_MAP.get(title_strategy, "Marketplace")])[0],
+        "new_marketplaces": prompt_out.get("recommended_marketplaces") or base.get("new_marketplaces") or _MARKETPLACE_MAP.get(title_strategy, []),
+        "marketplaces": prompt_out.get("recommended_marketplaces") or base.get("marketplaces") or _MARKETPLACE_MAP.get(title_strategy, []),
+        "discount_band": f"{min_pct}-{max_pct}%",
+        "new_discount_band": f"{min_pct}-{max_pct}%",
+        "discount_range": {
+            "min_percent": min_pct,
+            "max_percent": max_pct,
+        },
+        "urgency": str(prompt_out.get("urgency") or "MEDIUM").capitalize(),
+        "escalation": str(prompt_out.get("escalation_target") or base.get("escalation") or "Sales Manager"),
+        "action_steps": prompt_out.get("next_actions") or base.get("action_steps") or [],
+        "next_action": (prompt_out.get("next_actions") or [base.get("next_action") or "Manual review required."])[0],
+        "approval_required": bool(prompt_out.get("approval_required")),
+    })
+    return out
 
 
 def _coalesce(*values: Any, default: Any = None) -> Any:
@@ -142,20 +519,29 @@ def _fetch_inventory_context(payload: dict[str, Any]) -> dict[str, Any]:
     )
     inventory = inventory_rows[0] if inventory_rows else {}
 
+    sales_date_expr = safe_pg_date_expr("sales_date")
     sales_rows = run_query(
-        """
+        f"""
+        WITH sales_source AS (
+            SELECT
+                {sales_date_expr} AS parsed_sales_date,
+                qty,
+                amount
+            FROM sales_data
+            WHERE item ILIKE %s
+        )
         SELECT
             COUNT(*) AS transaction_count,
             SUM(
                 CASE
-                    WHEN sales_date::date >= CURRENT_DATE - INTERVAL '90 days'
+                    WHEN parsed_sales_date >= CURRENT_DATE - INTERVAL '90 days'
                     THEN COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(qty,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC
                     ELSE 0
                 END
             ) AS qty_90,
             SUM(
                 CASE
-                    WHEN sales_date::date >= CURRENT_DATE - INTERVAL '365 days'
+                    WHEN parsed_sales_date >= CURRENT_DATE - INTERVAL '365 days'
                     THEN COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(qty,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC
                     ELSE 0
                 END
@@ -166,9 +552,8 @@ def _fetch_inventory_context(payload: dict[str, Any]) -> dict[str, Any]:
             SUM(
                 COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(amount,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC
             ) AS amount_total,
-            MAX(sales_date) AS last_sale_date
-        FROM sales_data
-        WHERE item ILIKE %s
+            MAX(parsed_sales_date) AS last_sale_date
+        FROM sales_source
         """,
         [f"%{sku}%"],
     )
@@ -551,7 +936,13 @@ def _build_strategy_record(payload: dict[str, Any]) -> dict[str, Any]:
 
 def generate_strategy(classification: dict[str, Any]) -> dict[str, Any]:
     """Generate a single-SKU strategy record from classification plus live context."""
-    return _build_strategy_record(classification)
+    base = _build_strategy_record(classification)
+    inputs = _normalise_inputs(classification)
+    try:
+        prompt_out = _build_structured_strategy_with_prompt(classification, inputs, base)
+        return _merge_prompt_and_legacy(prompt_out, base, classification, inputs)
+    except Exception:
+        return base
 
 
 def run_weekly_strategy(
@@ -575,5 +966,5 @@ def run_weekly_strategy(
             payload.setdefault("learning_db", context["learning_db"])
         if context["history_analysis"]:
             payload.setdefault("history_analysis", context["history_analysis"])
-        results.append(_build_strategy_record(payload))
+        results.append(generate_strategy(payload))
     return results

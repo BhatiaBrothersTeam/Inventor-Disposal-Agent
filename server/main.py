@@ -1,12 +1,12 @@
 ﻿import json
 import os
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 import logging
 from typing import Any, Optional
 
-import bcrypt
 import jwt
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query
@@ -208,14 +208,13 @@ def _require_admin(authorization: Optional[str]) -> dict[str, Any]:
 
 
 def _hash_password(raw: str) -> str:
-    return bcrypt.hashpw(raw.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    # Intentionally storing plain text passwords per current project requirement.
+    return raw
 
 
 def _verify_password(raw: str, password_hash: str) -> bool:
-    try:
-        return bcrypt.checkpw(raw.encode("utf-8"), password_hash.encode("utf-8"))
-    except Exception:
-        return False
+    # Intentionally plain text comparison per current project requirement.
+    return str(raw or "") == str(password_hash or "")
 
 
 def _log_activity(
@@ -886,6 +885,12 @@ def get_me_legacy(authorization: Optional[str] = Header(default=None)) -> dict[s
     user = _get_user_from_auth_header(authorization)
     return {"user": user}
 
+
+@app.post("/api/logout")
+def logout(_: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    # JWT sessions are stateless; frontend clears stored token on logout.
+    return {"success": True}
+
 @app.post("/api/chat")
 def chat(body: ChatRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     _require_permission(authorization, "ai_assistant", "view")
@@ -937,14 +942,122 @@ def classify(body: ClassifyRequest, authorization: Optional[str] = Header(defaul
 
 
 def _row_pick(row: dict[str, Any], *keys: str) -> Any:
+    def _has_value(value: Any) -> bool:
+        if value is None:
+            return False
+        if isinstance(value, str) and not value.strip():
+            return False
+        return True
+
+    def _canonical_key(value: Any) -> str:
+        return re.sub(r"[^a-z0-9]+", "", str(value or "").strip().lower())
+
     for key in keys:
-        if key in row and row.get(key) not in (None, ""):
+        if key in row and _has_value(row.get(key)):
             return row.get(key)
+
+    canonical_row: dict[str, Any] = {}
+    for raw_key, raw_value in row.items():
+        normalized_key = _canonical_key(raw_key)
+        if normalized_key and normalized_key not in canonical_row:
+            canonical_row[normalized_key] = raw_value
+
+    for key in keys:
+        value = canonical_row.get(_canonical_key(key))
+        if _has_value(value):
+            return value
     return None
 
 
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def _json_dumps(value: Any) -> str:
+    return json.dumps(_json_safe(value))
+
+
+def _parse_excel_date_value(value: Any) -> str | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        value = float(value)
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            serial_days = int(float(value))
+            if serial_days <= 0:
+                raise ValueError()
+            return (date(1899, 12, 30) + timedelta(days=serial_days)).isoformat()
+        except Exception as exc:
+            raise ValueError(f"Invalid Excel serial date: {value}") from exc
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        try:
+            serial_days = int(float(text))
+            if serial_days <= 0:
+                raise ValueError()
+            return (date(1899, 12, 30) + timedelta(days=serial_days)).isoformat()
+        except Exception as exc:
+            raise ValueError(f"Invalid Excel serial date: {text}") from exc
+
+    direct_formats = ["%Y-%m-%d", "%Y/%m/%d", "%m-%d-%Y", "%d-%m-%Y"]
+    for fmt in direct_formats:
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            pass
+
+    if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", text):
+        first, second, year = [int(part) for part in text.split("/")]
+        candidate_formats: list[str] = []
+        if first > 12:
+            candidate_formats = ["%d/%m/%Y"]
+        elif second > 12:
+            candidate_formats = ["%m/%d/%Y"]
+        else:
+            candidate_formats = ["%m/%d/%Y", "%d/%m/%Y"]
+
+        for fmt in candidate_formats:
+            try:
+                return datetime.strptime(text, fmt).date().isoformat()
+            except ValueError:
+                pass
+
+    raise ValueError(f"Invalid date value: {text}")
+
+
+def _normalize_upload_row_dates(row: dict[str, Any]) -> dict[str, Any]:
+    normalized: dict[str, Any] = {}
+    for key, value in row.items():
+        if "date" in re.sub(r"[^a-z0-9]+", "", str(key).lower()):
+            try:
+                normalized[key] = _parse_excel_date_value(value)
+            except ValueError as exc:
+                raise ValueError(f"Invalid date in column '{key}': {value}") from exc
+        else:
+            normalized[key] = _json_safe(value)
+    return normalized
+
+
 def _normalize_upload_inventory_row(row: dict[str, Any]) -> dict[str, Any]:
-    sku = str(_row_pick(row, "sku", "item", "inventory_number", "item_code") or "").strip()
+    sku = str(_row_pick(row, "sku_code", "sku", "item", "inventory_number", "item_code") or "").strip()
     item_name = str(_row_pick(row, "display_name", "item_name", "description", "product_name") or "").strip()
     sum_on_hand = _row_pick(row, "sum_on_hand", "on_hand", "qty", "quantity", "stock_on_hand")
     avg_cost = _row_pick(row, "avg_cost", "unit_cost", "cost")
@@ -963,6 +1076,50 @@ def _normalize_upload_inventory_row(row: dict[str, Any]) -> dict[str, Any]:
         "product_segment": str(_row_pick(row, "product_segment", "segment") or ""),
     }
     return payload
+
+
+def _canonical_upload_column(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(value or "").strip().lower())
+
+
+def _has_any_upload_column(headers: set[str], aliases: list[str]) -> bool:
+    return any(_canonical_upload_column(alias) in headers for alias in aliases)
+
+
+def _validate_upload_template_records(records: list[dict[str, Any]], upload_type: str) -> None:
+    invalid_rows = [index + 1 for index, row in enumerate(records) if not isinstance(row, dict)]
+    if invalid_rows:
+        preview = ", ".join(str(row) for row in invalid_rows[:10])
+        suffix = ", ..." if len(invalid_rows) > 10 else ""
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid file format. Rows must be object-like records. "
+                f"Invalid rows: {preview}{suffix}."
+            ),
+        )
+
+    headers: set[str] = set()
+    for row in records:
+        for key in row.keys():
+            headers.add(_canonical_upload_column(key))
+
+    mandatory_columns = [
+        "sku_code",
+        "display_name",
+        "subsidiary",
+        "agency_brand",
+        "sum_on_hand",
+        "avg_cost",
+    ]
+    missing_mandatory = [
+        column for column in mandatory_columns if _canonical_upload_column(column) not in headers
+    ]
+    if missing_mandatory:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Missing mandatory column(s): {', '.join(missing_mandatory)}.",
+        )
 
 
 def _save_classification_memory(
@@ -986,8 +1143,8 @@ def _save_classification_memory(
             f"upload:{batch_id}:{sku}",
             sku,
             batch_id,
-            json.dumps(input_payload),
-            json.dumps(output_payload),
+            _json_dumps(input_payload),
+            _json_dumps(output_payload),
             decision_summary,
         ],
         fetch=False,
@@ -1016,10 +1173,10 @@ def _persist_strategy_result(classification_payload: dict[str, Any], strategy_pa
             strategy_payload.get("urgency"),
             strategy_payload.get("escalation"),
             strategy_payload.get("expected_recovery_percent"),
-            json.dumps(strategy_payload.get("new_marketplaces") or strategy_payload.get("marketplaces") or []),
-            json.dumps(strategy_payload.get("action_steps") or []),
+            _json_dumps(strategy_payload.get("new_marketplaces") or strategy_payload.get("marketplaces") or []),
+            _json_dumps(strategy_payload.get("action_steps") or []),
             strategy_payload.get("reasoning"),
-            json.dumps(strategy_payload),
+            _json_dumps(strategy_payload),
         ],
     )
     return saved_rows[0] if saved_rows else None
@@ -1046,8 +1203,8 @@ def _save_agent_memory(
             sku,
             batch_id,
             row_number,
-            json.dumps(input_payload),
-            json.dumps(output_payload),
+            _json_dumps(input_payload),
+            _json_dumps(output_payload),
             decision_summary,
         ],
         fetch=False,
@@ -1083,6 +1240,7 @@ def process_agent_upload(
     records = body.records or []
     if not records:
         raise HTTPException(status_code=400, detail="records array is required")
+    _validate_upload_template_records(records, agent_name)
 
     batch_rows = run_query(
         """
@@ -1096,7 +1254,7 @@ def process_agent_upload(
             int(user.get("id") or 0) or None,
             len(records),
             "processing",
-            json.dumps(body.file_details or {}),
+            _json_dumps(body.file_details or {}),
         ],
     )
     batch = batch_rows[0]
@@ -1110,8 +1268,13 @@ def process_agent_upload(
         try:
             if not isinstance(raw_row, dict):
                 raise ValueError("Invalid row format")
-            normalized = _normalize_upload_inventory_row(raw_row)
+            prepared_row = _normalize_upload_row_dates(raw_row)
+            normalized = _normalize_upload_inventory_row(prepared_row)
             sku_value = str(normalized.get("item") or "").strip()
+            if agent_name in {"strategy", "execution"} and not sku_value:
+                raise ValueError(
+                    "Missing SKU/item value. Required column: sku_code."
+                )
 
             output_payload: dict[str, Any]
             recommendation = ""
@@ -1164,8 +1327,8 @@ def process_agent_upload(
                     row_number,
                     sku_value,
                     normalized.get("display_name") or "",
-                    json.dumps(raw_row),
-                    json.dumps(output_payload),
+                    _json_dumps(prepared_row),
+                    _json_dumps(output_payload),
                     recommendation,
                     "processed",
                     None,
@@ -1179,7 +1342,7 @@ def process_agent_upload(
                 batch_id=batch_id,
                 row_number=row_number,
                 sku=sku_value,
-                input_payload=raw_row,
+                input_payload=prepared_row,
                 output_payload=output_payload,
                 decision_summary=decision_summary,
             )
@@ -1192,6 +1355,10 @@ def process_agent_upload(
             })
         except Exception as exc:
             failed += 1
+            failed_sku = str(_row_pick(raw_row or {}, "sku_code", "sku", "item", "inventory_number", "item_code") or "")
+            failed_item_name = str(
+                _row_pick(raw_row or {}, "display_name", "item_name", "description", "product_name") or ""
+            )
             run_query(
                 """
                 INSERT INTO agent_upload_items (batch_id, row_number, sku, item_name, input_payload, output_payload, recommendation, status, error_message)
@@ -1200,16 +1367,22 @@ def process_agent_upload(
                 [
                     batch_id,
                     row_number,
-                    str(_row_pick(raw_row or {}, "sku", "item", "inventory_number", "item_code") or ""),
-                    str(_row_pick(raw_row or {}, "display_name", "item_name", "description", "product_name") or ""),
-                    json.dumps(raw_row if isinstance(raw_row, dict) else {"raw": str(raw_row)}),
-                    json.dumps({"error": str(exc)}),
+                    failed_sku,
+                    failed_item_name,
+                    _json_dumps(raw_row if isinstance(raw_row, dict) else {"raw": str(raw_row)}),
+                    _json_dumps({"error": str(exc)}),
                     "",
                     "failed",
                     str(exc),
                 ],
                 fetch=False,
             )
+            results.append({
+                "row_number": row_number,
+                "sku": failed_sku,
+                "status": "failed",
+                "error": str(exc),
+            })
 
     summary = {
         "total_records": len(records),
@@ -1227,7 +1400,7 @@ def process_agent_upload(
             completed_at = NOW()
         WHERE id = %s
         """,
-        [processed, failed, summary["status"], json.dumps(summary), batch_id],
+        [processed, failed, summary["status"], _json_dumps(summary), batch_id],
         fetch=False,
     )
 
@@ -1304,6 +1477,7 @@ def classify_upload(
     records = body.records or []
     if not records:
         raise HTTPException(status_code=400, detail="records array is required")
+    _validate_upload_template_records(records, "classification")
 
     batch_rows = run_query(
         """
@@ -1316,7 +1490,7 @@ def classify_upload(
             int(user.get("id") or 0) or None,
             len(records),
             "processing",
-            json.dumps(body.file_details or {}),
+            _json_dumps(body.file_details or {}),
         ],
     )
     batch = batch_rows[0]
@@ -1329,17 +1503,18 @@ def classify_upload(
         try:
             if not isinstance(raw_row, dict):
                 raise ValueError("Invalid row format")
-            normalized = _normalize_upload_inventory_row(raw_row)
+            prepared_row = _normalize_upload_row_dates(raw_row)
+            normalized = _normalize_upload_inventory_row(prepared_row)
             sku_value = str(normalized.get("item") or "").strip()
             if not sku_value:
-                raise ValueError("Missing SKU/item value")
+                raise ValueError("Missing SKU/item value. Required column: sku_code.")
 
             classification = classify_inventory_record(normalized)
             classification["source"] = "uploaded_inventory"
             classification["upload_batch_id"] = batch_id
             classification["upload_row_number"] = row_number
 
-            metadata_payload = json.dumps({
+            metadata_payload = _json_dumps({
                 "metrics": classification.get("metrics"),
                 "data_quality": classification.get("data_quality"),
                 "source": "uploaded_inventory",
@@ -1373,8 +1548,8 @@ def classify_upload(
                     row_number,
                     classification.get("sku"),
                     classification.get("display_name"),
-                    json.dumps(raw_row),
-                    json.dumps(classification),
+                    _json_dumps(prepared_row),
+                    _json_dumps(classification),
                     "processed",
                     None,
                 ],
@@ -1394,10 +1569,10 @@ def classify_upload(
                 [
                     batch_id,
                     row_number,
-                    str(_row_pick(raw_row or {}, "sku", "item", "inventory_number", "item_code") or ""),
+                    str(_row_pick(raw_row or {}, "sku_code", "sku", "item", "inventory_number", "item_code") or ""),
                     str(_row_pick(raw_row or {}, "display_name", "item_name", "description", "product_name") or ""),
-                    json.dumps(raw_row if isinstance(raw_row, dict) else {"raw": str(raw_row)}),
-                    json.dumps({"error": str(exc)}),
+                    _json_dumps(raw_row if isinstance(raw_row, dict) else {"raw": str(raw_row)}),
+                    _json_dumps({"error": str(exc)}),
                     "failed",
                     str(exc),
                 ],
@@ -1420,7 +1595,7 @@ def classify_upload(
             metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb
         WHERE id = %s
         """,
-        [processed, failed, summary["status"], json.dumps({"summary": summary}), batch_id],
+        [processed, failed, summary["status"], _json_dumps({"summary": summary}), batch_id],
         fetch=False,
     )
 
@@ -1748,7 +1923,7 @@ def get_user_password(user_id: int, authorization: Optional[str] = Header(defaul
         "user_id": record.get("id"),
         "email": record.get("email"),
         "password": record.get("password_hash"),
-        "password_type": "bcrypt_hash",
+        "password_type": "plain_text",
     }
 
 

@@ -7,6 +7,8 @@ import {
   generateStrategy,
   processAgentUpload,
 } from '../../services/api';
+import { downloadAgentTemplateCsv, validateAgentUploadRecords } from '../../utils/agentUploadTemplates';
+import { downloadExcelFromRows, downloadPdfFromRows } from '../../utils/agentExport';
 import './AgentPages.css';
 
 const ESCALATION_COLOR = { CEO: 'red', 'Sales Manager': 'orange', None: 'green' };
@@ -18,6 +20,7 @@ const StrategyPage = () => {
   const [uploadFile, setUploadFile] = useState(null);
   const [uploadSummary, setUploadSummary] = useState(null);
   const [uploadRows, setUploadRows] = useState([]);
+  const [uploadFailures, setUploadFailures] = useState([]);
   const [uploadHistory, setUploadHistory] = useState([]);
   const [selectedBatchId, setSelectedBatchId] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -68,6 +71,7 @@ const StrategyPage = () => {
     setStrategy(null);
     setUploadSummary(null);
     setUploadRows([]);
+    setUploadFailures([]);
     setSelectedBatchId(null);
 
     const c = await classifyItem(cleanSku);
@@ -87,11 +91,13 @@ const StrategyPage = () => {
     setError('');
     setClassification(null);
     setStrategy(null);
+    setUploadFailures([]);
 
     try {
       const records = await parseUploadFile(uploadFile);
-      if (!records.length) {
-        setError('No rows found in uploaded file.');
+      const validation = validateAgentUploadRecords(records, 'strategy');
+      if (!validation.ok) {
+        setError(validation.message || 'Invalid upload template structure.');
         setLoading(false);
         return;
       }
@@ -103,7 +109,17 @@ const StrategyPage = () => {
       });
       setUploadSummary(data?.summary || null);
       setSelectedBatchId(data?.batch_id || null);
-      setUploadRows(Array.isArray(data?.results) ? data.results : []);
+      const resultRows = Array.isArray(data?.results) ? data.results : [];
+      setUploadRows(resultRows.filter((row) => row?.status === 'processed'));
+      setUploadFailures(
+        resultRows
+          .filter((row) => row?.status === 'failed')
+          .map((row) => ({
+            row_number: row?.row_number,
+            sku: row?.sku || 'Not Available',
+            error: row?.error || 'Row processing failed',
+          }))
+      );
 
       const refreshed = await fetchAgentUploads('strategy', 20);
       setUploadHistory(Array.isArray(refreshed?.uploads) ? refreshed.uploads : []);
@@ -128,7 +144,15 @@ const StrategyPage = () => {
           sku: item.sku,
           output: item.output_payload,
         }));
+      const failed = (data?.items || [])
+        .filter((item) => item.status === 'failed')
+        .map((item) => ({
+          row_number: item.row_number,
+          sku: item.sku || 'Not Available',
+          error: item.error_message || 'Row processing failed',
+        }));
       setUploadRows(rows);
+      setUploadFailures(failed);
       setSelectedBatchId(batchId);
       setUploadSummary({
         total_records: data?.batch?.total_records || 0,
@@ -145,6 +169,71 @@ const StrategyPage = () => {
 
   const escalation = strategy?.escalation || 'None';
   const escColor = ESCALATION_COLOR[escalation] || 'gray';
+
+  const buildStrategyExportRows = () => {
+    if (uploadRows.length > 0) {
+      return uploadRows.map((row) => {
+        const payload = row.output || {};
+        const cls = payload.classification || {};
+        const stg = payload.strategy || {};
+        return {
+          row_number: row.row_number,
+          sku: row.sku || cls.sku || 'Not Available',
+          tier: cls.classification_tier || 'Not Available',
+          primary_strategy: stg.new_assigned_strategy || stg.strategy || 'Not Available',
+          target_segment: stg.new_target_segment || 'Not Available',
+          next_action: stg.next_action || 'Not Available',
+          risk_level: stg.risk_level || stg.risk || 'Not Available',
+          confidence_score: stg.confidence_score ?? stg.confidence ?? 'Not Available',
+        };
+      });
+    }
+
+    if (classification || strategy) {
+      return [{
+        row_number: 1,
+        sku: classification?.sku || 'Not Available',
+        tier: classification?.classification_tier || 'Not Available',
+        primary_strategy: strategy?.new_assigned_strategy || strategy?.strategy || 'Not Available',
+        target_segment: strategy?.new_target_segment || 'Not Available',
+        next_action: strategy?.next_action || 'Not Available',
+        risk_level: strategy?.risk_level || strategy?.risk || 'Not Available',
+        confidence_score: strategy?.confidence_score ?? strategy?.confidence ?? 'Not Available',
+      }];
+    }
+
+    return [];
+  };
+
+  const onExportExcel = () => {
+    const rows = buildStrategyExportRows();
+    if (!rows.length) return;
+    downloadExcelFromRows('strategy-agent-report.xlsx', rows, [
+      { header: 'Row', key: 'row_number' },
+      { header: 'SKU', key: 'sku' },
+      { header: 'Tier', key: 'tier' },
+      { header: 'Primary Strategy', key: 'primary_strategy' },
+      { header: 'Target Segment', key: 'target_segment' },
+      { header: 'Next Action', key: 'next_action' },
+      { header: 'Risk Level', key: 'risk_level' },
+      { header: 'Confidence Score', key: 'confidence_score' },
+    ]);
+  };
+
+  const onExportPdf = () => {
+    const rows = buildStrategyExportRows();
+    if (!rows.length) return;
+    downloadPdfFromRows('strategy-agent-report.pdf', 'Strategy Agent Report', rows, [
+      { header: 'Row', key: 'row_number' },
+      { header: 'SKU', key: 'sku' },
+      { header: 'Tier', key: 'tier' },
+      { header: 'Primary Strategy', key: 'primary_strategy' },
+      { header: 'Target Segment', key: 'target_segment' },
+      { header: 'Next Action', key: 'next_action' },
+      { header: 'Risk Level', key: 'risk_level' },
+      { header: 'Confidence Score', key: 'confidence_score' },
+    ]);
+  };
 
   return (
     <div className="agent-page">
@@ -183,6 +272,25 @@ const StrategyPage = () => {
           <button className="agent-button" onClick={onProcessUpload} disabled={loading || !uploadFile}>
             {loading ? 'Processing…' : 'Upload & Generate Strategy'}
           </button>
+          <button
+            className="agent-button agent-button--secondary"
+            onClick={() => downloadAgentTemplateCsv('strategy')}
+            disabled={loading}
+          >
+            Download Template
+          </button>
+        </div>
+        <div className="agent-output-card" style={{ marginTop: 12, background: '#f8fafc' }}>
+          <h3>Upload Format</h3>
+          <ul className="agent-list">
+            <li>Mandatory: sku_code</li>
+            <li>Mandatory: display_name</li>
+            <li>Mandatory: subsidiary</li>
+            <li>Mandatory: agency_brand</li>
+            <li>Mandatory: sum_on_hand</li>
+            <li>Mandatory: avg_cost</li>
+            <li>Use the Download Template button to get the exact required structure.</li>
+          </ul>
         </div>
         {uploadHistory.length > 0 && (
           <div className="agent-table-wrap" style={{ marginTop: 12 }}>
@@ -228,6 +336,15 @@ const StrategyPage = () => {
         </div>
       )}
 
+      {(uploadRows.length > 0 || classification || strategy) && (
+        <div className="agent-table-toolbar" style={{ marginTop: 12 }}>
+          <div className="agent-export-actions">
+            <button className="agent-button agent-button--secondary" onClick={onExportExcel}>Export Excel</button>
+            <button className="agent-button agent-button--secondary" onClick={onExportPdf}>Export PDF</button>
+          </div>
+        </div>
+      )}
+
       {uploadRows.length > 0 && (
         <div className="agent-output-card agent-output-card--full" style={{ marginTop: 14 }}>
           <h3>Uploaded Strategy Output</h3>
@@ -259,6 +376,32 @@ const StrategyPage = () => {
                     </tr>
                   );
                 })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {uploadFailures.length > 0 && (
+        <div className="agent-output-card agent-output-card--full" style={{ marginTop: 14 }}>
+          <h3>Failed Rows</h3>
+          <div className="agent-table-wrap">
+            <table className="agent-table">
+              <thead>
+                <tr>
+                  <th>Row</th>
+                  <th>SKU</th>
+                  <th>Error</th>
+                </tr>
+              </thead>
+              <tbody>
+                {uploadFailures.map((row) => (
+                  <tr key={`failed-${row.row_number}-${row.sku}`}>
+                    <td>{row.row_number}</td>
+                    <td>{row.sku}</td>
+                    <td>{row.error}</td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
