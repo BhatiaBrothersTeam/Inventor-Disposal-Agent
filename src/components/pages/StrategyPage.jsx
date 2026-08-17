@@ -364,18 +364,6 @@ const StrategyPage = () => {
             Download Template
           </button>
         </div>
-        <div className="agent-output-card" style={{ marginTop: 12, background: '#f8fafc' }}>
-          <h3>Upload Format</h3>
-          <ul className="agent-list">
-            <li>Mandatory: sku_code</li>
-            <li>Mandatory: display_name</li>
-            <li>Mandatory: subsidiary</li>
-            <li>Mandatory: agency_brand</li>
-            <li>Mandatory: sum_on_hand</li>
-            <li>Mandatory: avg_cost</li>
-            <li>Use the Download Template button to get the exact required structure.</li>
-          </ul>
-        </div>
         {uploadHistory.length > 0 && (
           <div className="agent-table-wrap" style={{ marginTop: 12 }}>
             <table className="agent-table">
