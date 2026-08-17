@@ -256,8 +256,10 @@ def _public_user(user: dict[str, str]) -> dict[str, Any]:
         "email": user.get("email", ""),
         "full_name": user.get("name", ""),
         "designation": user.get("designation", ""),
+        "company_name": user.get("company_name", ""),
         "role": user.get("role", "user"),
         "is_active": bool(user.get("is_active", True)),
+        "profile_preferences": user.get("profile_preferences") if isinstance(user.get("profile_preferences"), dict) else {},
         "permissions": permissions,
         "permission_rows": permission_rows,
     }
@@ -277,7 +279,7 @@ def _create_access_token(user: dict[str, Any]) -> str:
 
 def _find_user_by_email(email: str) -> Optional[dict[str, Any]]:
     rows = run_query(
-        "SELECT id, name, phone, email, designation, role, password_hash, is_active FROM users WHERE lower(email) = lower(%s) LIMIT 1",
+        "SELECT id, name, phone, email, designation, company_name, profile_preferences, role, password_hash, is_active FROM users WHERE lower(email) = lower(%s) LIMIT 1",
         [email],
     )
     return rows[0] if rows else None
@@ -285,7 +287,7 @@ def _find_user_by_email(email: str) -> Optional[dict[str, Any]]:
 
 def _find_user_by_id(user_id: int) -> Optional[dict[str, Any]]:
     rows = run_query(
-        "SELECT id, name, phone, email, designation, role, password_hash, is_active FROM users WHERE id = %s LIMIT 1",
+        "SELECT id, name, phone, email, designation, company_name, profile_preferences, role, password_hash, is_active FROM users WHERE id = %s LIMIT 1",
         [user_id],
     )
     return rows[0] if rows else None
@@ -362,6 +364,8 @@ CREATE TABLE IF NOT EXISTS users (
     phone          VARCHAR(40),
     email          VARCHAR(255) NOT NULL UNIQUE,
     designation    VARCHAR(120) NOT NULL DEFAULT 'Operator',
+    company_name   VARCHAR(160) NOT NULL DEFAULT '',
+    profile_preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
     role           VARCHAR(40) NOT NULL DEFAULT 'user',
     password_hash  TEXT NOT NULL,
     is_active      BOOLEAN NOT NULL DEFAULT TRUE,
@@ -485,6 +489,8 @@ CREATE TABLE IF NOT EXISTS agent_memory (
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(40);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS designation VARCHAR(120) NOT NULL DEFAULT 'Operator';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS company_name VARCHAR(160) NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_preferences JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(40) NOT NULL DEFAULT 'user';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW();
@@ -585,9 +591,79 @@ class StrategyRequest(BaseModel):
     classification: dict[str, Any]
 
 
+class StrategyPricingReviewRequest(BaseModel):
+    classification: dict[str, Any]
+    strategy: dict[str, Any]
+    pricing_review: dict[str, Any] = {}
+
+
 class ExecuteRequest(BaseModel):
     classification: dict[str, Any]
     strategy: dict[str, Any]
+
+
+class ProfileUpdateRequest(BaseModel):
+    name: str
+    email: str
+    phone: str = ""
+    designation: str = ""
+    company_name: str = ""
+    profile_preferences: dict[str, Any] = {}
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if len(normalized) < 2:
+            raise ValueError("Name must be at least 2 characters")
+        return normalized
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not _EMAIL_RE.match(normalized):
+            raise ValueError("Enter a valid email address")
+        return normalized
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, value: str) -> str:
+        normalized = value.strip()
+        if normalized and len(normalized) < 6:
+            raise ValueError("Phone number must be at least 6 characters")
+        return normalized
+
+    @field_validator("designation")
+    @classmethod
+    def validate_designation(cls, value: str) -> str:
+        normalized = value.strip()
+        if normalized and len(normalized) < 2:
+            raise ValueError("Designation must be at least 2 characters")
+        return normalized
+
+    @field_validator("company_name")
+    @classmethod
+    def validate_company_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if len(normalized) > 160:
+            raise ValueError("Company name is too long")
+        return normalized
+
+    @field_validator("profile_preferences")
+    @classmethod
+    def validate_profile_preferences(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise ValueError("profile_preferences must be an object")
+        allowed = {
+            "twoFactor",
+            "emailAlerts",
+        }
+        cleaned: dict[str, Any] = {}
+        for key in allowed:
+            if key in value:
+                cleaned[key] = bool(value.get(key))
+        return cleaned
 
 
 _REQUIRED_CLASSIFICATION_FIELDS = {"sku", "classification_tier", "age_bucket", "priority_score", "metrics"}
@@ -742,6 +818,8 @@ class UserCreateRequest(BaseModel):
     phone: str
     email: str
     designation: str
+    company_name: str = ""
+    profile_preferences: dict[str, Any] = {}
     role: str = "user"
     password: str
     is_active: bool = True
@@ -779,6 +857,29 @@ class UserCreateRequest(BaseModel):
             raise ValueError("Designation must be at least 2 characters")
         return normalized
 
+    @field_validator("company_name")
+    @classmethod
+    def validate_company_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if len(normalized) > 160:
+            raise ValueError("Company name is too long")
+        return normalized
+
+    @field_validator("profile_preferences")
+    @classmethod
+    def validate_profile_preferences(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise ValueError("profile_preferences must be an object")
+        allowed = {
+            "twoFactor",
+            "emailAlerts",
+        }
+        cleaned: dict[str, Any] = {}
+        for key in allowed:
+            if key in value:
+                cleaned[key] = bool(value.get(key))
+        return cleaned
+
     @field_validator("role")
     @classmethod
     def validate_role(cls, value: str) -> str:
@@ -800,6 +901,8 @@ class UserUpdateRequest(BaseModel):
     phone: str
     email: str
     designation: str
+    company_name: str = ""
+    profile_preferences: dict[str, Any] = {}
     role: str = "user"
     is_active: bool = True
     password: Optional[str] = None
@@ -836,6 +939,29 @@ class UserUpdateRequest(BaseModel):
         if len(normalized) < 2:
             raise ValueError("Designation must be at least 2 characters")
         return normalized
+
+    @field_validator("company_name")
+    @classmethod
+    def validate_company_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if len(normalized) > 160:
+            raise ValueError("Company name is too long")
+        return normalized
+
+    @field_validator("profile_preferences")
+    @classmethod
+    def validate_profile_preferences(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise ValueError("profile_preferences must be an object")
+        allowed = {
+            "twoFactor",
+            "emailAlerts",
+        }
+        cleaned: dict[str, Any] = {}
+        for key in allowed:
+            if key in value:
+                cleaned[key] = bool(value.get(key))
+        return cleaned
 
     @field_validator("role")
     @classmethod
@@ -878,6 +1004,55 @@ def login(body: LoginRequest) -> dict[str, Any]:
 def get_me(authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     user = _get_user_from_auth_header(authorization)
     return {"user": user}
+
+
+@app.put("/api/me")
+def update_me(body: ProfileUpdateRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    current_user = _get_user_from_auth_header(authorization)
+    user_id = int(current_user.get("id") or 0)
+    if user_id <= 0:
+        raise HTTPException(status_code=401, detail="Invalid user session")
+
+    duplicate = _find_user_by_email(body.email)
+    if duplicate and int(duplicate.get("id") or 0) != user_id:
+        raise HTTPException(status_code=409, detail="Email is already registered")
+
+    run_query(
+        """
+        UPDATE users
+        SET name = %s,
+            email = %s,
+            phone = %s,
+            designation = %s,
+            company_name = %s,
+            profile_preferences = %s::jsonb,
+            updated_at = NOW()
+        WHERE id = %s
+        """,
+        [
+            body.name,
+            body.email,
+            body.phone,
+            body.designation or (current_user.get("designation") or "Operator"),
+            body.company_name,
+            json.dumps(body.profile_preferences or {}),
+            user_id,
+        ],
+        fetch=False,
+    )
+
+    refreshed = _find_user_by_id(user_id)
+    if not refreshed:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    _log_activity(
+        action="profile.updated",
+        actor_user_id=user_id,
+        target_type="user",
+        target_id=str(user_id),
+        details={"email": body.email, "company_name": body.company_name},
+    )
+    return {"user": _public_user(refreshed)}
 
 
 @app.get("/api/auth/me")
@@ -1180,6 +1355,67 @@ def _persist_strategy_result(classification_payload: dict[str, Any], strategy_pa
         ],
     )
     return saved_rows[0] if saved_rows else None
+
+
+def _apply_pricing_review(
+    *,
+    classification: dict[str, Any],
+    strategy_payload: dict[str, Any],
+    review_payload: dict[str, Any],
+    reviewer: dict[str, Any],
+) -> dict[str, Any]:
+    strategy_out = dict(strategy_payload or {})
+    pricing = dict(strategy_out.get("pricing_recommendation") or {})
+    strategy_blocks = pricing.get("strategies") if isinstance(pricing.get("strategies"), dict) else {}
+
+    selected_strategy = str(review_payload.get("selected_strategy") or pricing.get("selected_strategy") or "discount_tiering").strip()
+    if selected_strategy not in strategy_blocks:
+        raise HTTPException(status_code=400, detail="Invalid selected_strategy for pricing review")
+
+    selected_block = dict(strategy_blocks.get(selected_strategy) or {})
+
+    edited_list_price = review_payload.get("recommended_list_price")
+    edited_floor_price = review_payload.get("floor_price")
+    list_price = float(edited_list_price) if edited_list_price not in (None, "") else float(selected_block.get("recommended_list_price") or pricing.get("recommended_list_price") or 0)
+    floor_price = float(edited_floor_price) if edited_floor_price not in (None, "") else float(selected_block.get("floor_price") or pricing.get("floor_price") or 0)
+
+    if list_price < 0 or floor_price < 0:
+        raise HTTPException(status_code=400, detail="recommended_list_price and floor_price must be >= 0")
+    if floor_price > list_price:
+        raise HTTPException(status_code=400, detail="floor_price cannot be greater than recommended_list_price")
+
+    selected_block["recommended_list_price"] = round(list_price, 2)
+    selected_block["floor_price"] = round(floor_price, 2)
+    strategy_blocks[selected_strategy] = selected_block
+
+    review_notes = str(review_payload.get("notes") or "").strip()
+    reviewer_name = str(reviewer.get("name") or reviewer.get("email") or "authorized_user")
+    reviewed_at = datetime.now(timezone.utc).isoformat()
+
+    pricing["selected_strategy"] = selected_strategy
+    pricing["strategies"] = strategy_blocks
+    pricing["recommended_list_price"] = round(list_price, 2)
+    pricing["floor_price"] = round(floor_price, 2)
+    pricing["review_status"] = "APPROVED"
+    pricing["review_required"] = False
+    pricing["reviewed_by"] = reviewer_name
+    pricing["reviewed_at"] = reviewed_at
+    pricing["review_notes"] = review_notes
+
+    strategy_out["pricing_recommendation"] = pricing
+    strategy_out["suggested_list_price"] = round(list_price, 2)
+    strategy_out["floor_price"] = round(floor_price, 2)
+    strategy_out["approval_required"] = False
+    strategy_out["pricing_review"] = {
+        "status": "APPROVED",
+        "reviewed_by": reviewer_name,
+        "reviewed_at": reviewed_at,
+        "notes": review_notes,
+        "was_edited": bool(edited_list_price not in (None, "") or edited_floor_price not in (None, "") or review_notes),
+    }
+    strategy_out["reviewed_for_downstream_use"] = True
+    strategy_out["reviewed_classification_sku"] = classification.get("sku")
+    return strategy_out
 
 
 def _save_agent_memory(
@@ -1723,6 +1959,30 @@ def strategy(body: StrategyRequest, authorization: Optional[str] = Header(defaul
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.post("/api/strategy/review-pricing")
+def review_strategy_pricing(body: StrategyPricingReviewRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    reviewer = _require_permission(authorization, "strategy_agent", "approve")
+    _validate_classification(body.classification)
+    if not isinstance(body.strategy, dict) or not body.strategy:
+        raise HTTPException(status_code=400, detail="strategy payload is required")
+    try:
+        reviewed_strategy = _apply_pricing_review(
+            classification=body.classification,
+            strategy_payload=body.strategy,
+            review_payload=body.pricing_review or {},
+            reviewer=reviewer,
+        )
+        saved_record = _persist_strategy_result(body.classification, reviewed_strategy)
+        return {
+            "strategy": reviewed_strategy,
+            "saved_record": saved_record,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.post("/api/execute")
 def execute(body: ExecuteRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     _require_permission(authorization, "execution_agent", "add")
@@ -1774,7 +2034,7 @@ def list_users(authorization: Optional[str] = Header(default=None)) -> dict[str,
     _require_admin(authorization)
     rows = run_query(
         """
-        SELECT id, name, phone, email, designation, role, is_active, created_at, updated_at
+        SELECT id, name, phone, email, designation, company_name, profile_preferences, role, is_active, created_at, updated_at
         FROM users
         ORDER BY created_at DESC
         """
@@ -1799,11 +2059,11 @@ def create_user(body: UserCreateRequest, authorization: Optional[str] = Header(d
 
     rows = run_query(
         """
-        INSERT INTO users (name, phone, email, designation, role, password_hash, is_active, updated_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
-        RETURNING id, name, phone, email, designation, role, is_active, created_at, updated_at
+        INSERT INTO users (name, phone, email, designation, company_name, profile_preferences, role, password_hash, is_active, updated_at)
+        VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, NOW())
+        RETURNING id, name, phone, email, designation, company_name, profile_preferences, role, is_active, created_at, updated_at
         """,
-        [body.name, body.phone, body.email, body.designation, body.role, _hash_password(body.password), body.is_active],
+        [body.name, body.phone, body.email, body.designation, body.company_name, json.dumps(body.profile_preferences or {}), body.role, _hash_password(body.password), body.is_active],
     )
     user = rows[0]
     _upsert_user_permissions(int(user["id"]), [p.model_dump() for p in body.permissions])
@@ -1835,10 +2095,22 @@ def update_user(user_id: int, body: UserUpdateRequest, authorization: Optional[s
             """
             UPDATE users
             SET name = %s, phone = %s, email = %s, designation = %s, role = %s,
+                company_name = %s, profile_preferences = %s::jsonb,
                 is_active = %s, password_hash = %s, updated_at = NOW()
             WHERE id = %s
             """,
-            [body.name, body.phone, body.email, body.designation, body.role, body.is_active, _hash_password(body.password), user_id],
+            [
+                body.name,
+                body.phone,
+                body.email,
+                body.designation,
+                body.role,
+                body.company_name,
+                json.dumps(body.profile_preferences or {}),
+                body.is_active,
+                _hash_password(body.password),
+                user_id,
+            ],
             fetch=False,
         )
     else:
@@ -1846,17 +2118,28 @@ def update_user(user_id: int, body: UserUpdateRequest, authorization: Optional[s
             """
             UPDATE users
             SET name = %s, phone = %s, email = %s, designation = %s, role = %s,
+                company_name = %s, profile_preferences = %s::jsonb,
                 is_active = %s, updated_at = NOW()
             WHERE id = %s
             """,
-            [body.name, body.phone, body.email, body.designation, body.role, body.is_active, user_id],
+            [
+                body.name,
+                body.phone,
+                body.email,
+                body.designation,
+                body.role,
+                body.company_name,
+                json.dumps(body.profile_preferences or {}),
+                body.is_active,
+                user_id,
+            ],
             fetch=False,
         )
 
     _upsert_user_permissions(user_id, [p.model_dump() for p in body.permissions])
     rows = run_query(
         """
-        SELECT id, name, phone, email, designation, role, is_active, created_at, updated_at
+        SELECT id, name, phone, email, designation, company_name, profile_preferences, role, is_active, created_at, updated_at
         FROM users
         WHERE id = %s
         LIMIT 1

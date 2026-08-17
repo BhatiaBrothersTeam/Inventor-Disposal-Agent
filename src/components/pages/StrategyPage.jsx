@@ -6,7 +6,9 @@ import {
   fetchAgentUploads,
   generateStrategy,
   processAgentUpload,
+  reviewStrategyPricing,
 } from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
 import { downloadAgentTemplateCsv, validateAgentUploadRecords } from '../../utils/agentUploadTemplates';
 import { downloadExcelFromRows, downloadPdfFromRows } from '../../utils/agentExport';
 import './AgentPages.css';
@@ -14,9 +16,16 @@ import './AgentPages.css';
 const ESCALATION_COLOR = { CEO: 'red', 'Sales Manager': 'orange', None: 'green' };
 
 const StrategyPage = () => {
+  const { hasFeature } = useAuth();
   const [sku, setSku] = useState('');
   const [classification, setClassification] = useState(null);
   const [strategy, setStrategy] = useState(null);
+  const [pricingReview, setPricingReview] = useState({
+    selectedStrategy: 'discount_tiering',
+    recommendedListPrice: '',
+    floorPrice: '',
+    notes: '',
+  });
   const [uploadFile, setUploadFile] = useState(null);
   const [uploadSummary, setUploadSummary] = useState(null);
   const [uploadRows, setUploadRows] = useState([]);
@@ -25,6 +34,7 @@ const StrategyPage = () => {
   const [selectedBatchId, setSelectedBatchId] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [reviewSaving, setReviewSaving] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -41,6 +51,36 @@ const StrategyPage = () => {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!strategy?.pricing_recommendation) {
+      setPricingReview({
+        selectedStrategy: 'discount_tiering',
+        recommendedListPrice: '',
+        floorPrice: '',
+        notes: '',
+      });
+      return;
+    }
+    const selected = strategy.pricing_recommendation.selected_strategy || 'discount_tiering';
+    const block = strategy.pricing_recommendation.strategies?.[selected] || {};
+    setPricingReview({
+      selectedStrategy: selected,
+      recommendedListPrice: String(
+        block.recommended_list_price
+          ?? strategy.pricing_recommendation.recommended_list_price
+          ?? strategy.suggested_list_price
+          ?? ''
+      ),
+      floorPrice: String(
+        block.floor_price
+          ?? strategy.pricing_recommendation.floor_price
+          ?? strategy.floor_price
+          ?? ''
+      ),
+      notes: strategy.pricing_recommendation.review_notes || '',
+    });
+  }, [strategy]);
 
   const parseUploadFile = (file) => new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -169,6 +209,34 @@ const StrategyPage = () => {
 
   const escalation = strategy?.escalation || 'None';
   const escColor = ESCALATION_COLOR[escalation] || 'gray';
+  const canApprovePricing = hasFeature('strategy_agent.approve') || hasFeature('strategy_agent.edit');
+
+  const onSavePricingReview = async () => {
+    if (!classification || !strategy || !strategy?.pricing_recommendation) return;
+    const listPrice = Number(pricingReview.recommendedListPrice);
+    const floorPrice = Number(pricingReview.floorPrice);
+    if (Number.isNaN(listPrice) || Number.isNaN(floorPrice)) {
+      setError('Recommended list price and floor price must be valid numbers.');
+      return;
+    }
+    setReviewSaving(true);
+    setError('');
+    try {
+      const response = await reviewStrategyPricing(classification, strategy, {
+        selected_strategy: pricingReview.selectedStrategy,
+        recommended_list_price: listPrice,
+        floor_price: floorPrice,
+        notes: pricingReview.notes,
+      });
+      if (response?.error) {
+        setError(response.error);
+      } else {
+        setStrategy(response?.strategy || strategy);
+      }
+    } finally {
+      setReviewSaving(false);
+    }
+  };
 
   const buildStrategyExportRows = () => {
     if (uploadRows.length > 0) {
@@ -181,6 +249,10 @@ const StrategyPage = () => {
           sku: row.sku || cls.sku || 'Not Available',
           tier: cls.classification_tier || 'Not Available',
           primary_strategy: stg.new_assigned_strategy || stg.strategy || 'Not Available',
+          pricing_strategy: stg?.pricing_recommendation?.selected_strategy || 'Not Available',
+          list_price: stg?.suggested_list_price ?? stg?.pricing_recommendation?.recommended_list_price ?? 'Not Available',
+          floor_price: stg?.floor_price ?? stg?.pricing_recommendation?.floor_price ?? 'Not Available',
+          review_status: stg?.pricing_recommendation?.review_status || 'PENDING_REVIEW',
           target_segment: stg.new_target_segment || 'Not Available',
           next_action: stg.next_action || 'Not Available',
           risk_level: stg.risk_level || stg.risk || 'Not Available',
@@ -195,6 +267,10 @@ const StrategyPage = () => {
         sku: classification?.sku || 'Not Available',
         tier: classification?.classification_tier || 'Not Available',
         primary_strategy: strategy?.new_assigned_strategy || strategy?.strategy || 'Not Available',
+        pricing_strategy: strategy?.pricing_recommendation?.selected_strategy || 'Not Available',
+        list_price: strategy?.suggested_list_price ?? strategy?.pricing_recommendation?.recommended_list_price ?? 'Not Available',
+        floor_price: strategy?.floor_price ?? strategy?.pricing_recommendation?.floor_price ?? 'Not Available',
+        review_status: strategy?.pricing_recommendation?.review_status || 'PENDING_REVIEW',
         target_segment: strategy?.new_target_segment || 'Not Available',
         next_action: strategy?.next_action || 'Not Available',
         risk_level: strategy?.risk_level || strategy?.risk || 'Not Available',
@@ -213,6 +289,10 @@ const StrategyPage = () => {
       { header: 'SKU', key: 'sku' },
       { header: 'Tier', key: 'tier' },
       { header: 'Primary Strategy', key: 'primary_strategy' },
+      { header: 'Pricing Strategy', key: 'pricing_strategy' },
+      { header: 'List Price (AED)', key: 'list_price' },
+      { header: 'Floor Price (AED)', key: 'floor_price' },
+      { header: 'Review Status', key: 'review_status' },
       { header: 'Target Segment', key: 'target_segment' },
       { header: 'Next Action', key: 'next_action' },
       { header: 'Risk Level', key: 'risk_level' },
@@ -228,6 +308,10 @@ const StrategyPage = () => {
       { header: 'SKU', key: 'sku' },
       { header: 'Tier', key: 'tier' },
       { header: 'Primary Strategy', key: 'primary_strategy' },
+      { header: 'Pricing Strategy', key: 'pricing_strategy' },
+      { header: 'List Price (AED)', key: 'list_price' },
+      { header: 'Floor Price (AED)', key: 'floor_price' },
+      { header: 'Review Status', key: 'review_status' },
       { header: 'Target Segment', key: 'target_segment' },
       { header: 'Next Action', key: 'next_action' },
       { header: 'Risk Level', key: 'risk_level' },
@@ -356,6 +440,9 @@ const StrategyPage = () => {
                   <th>SKU</th>
                   <th>Tier</th>
                   <th>Strategy</th>
+                      <th>List Price</th>
+                      <th>Floor Price</th>
+                      <th>Review</th>
                   <th>Segment</th>
                   <th>Next Action</th>
                 </tr>
@@ -371,6 +458,9 @@ const StrategyPage = () => {
                       <td>{row.sku || cls.sku || 'Not Available'}</td>
                       <td>{cls.classification_tier || 'Not Available'}</td>
                       <td>{stg.new_assigned_strategy || stg.strategy || 'Not Available'}</td>
+                      <td>{stg.suggested_list_price ?? stg?.pricing_recommendation?.recommended_list_price ?? 'Not Available'}</td>
+                      <td>{stg.floor_price ?? stg?.pricing_recommendation?.floor_price ?? 'Not Available'}</td>
+                      <td>{stg?.pricing_recommendation?.review_status || 'PENDING_REVIEW'}</td>
                       <td>{stg.new_target_segment || 'Not Available'}</td>
                       <td>{stg.next_action || 'Not Available'}</td>
                     </tr>
@@ -440,11 +530,107 @@ const StrategyPage = () => {
               <div className="agent-kv"><span>Strategy</span><strong>{strategy.new_assigned_strategy || '—'}</strong></div>
               <div className="agent-kv"><span>Target Segment</span><strong>{strategy.new_target_segment || '—'}</strong></div>
               <div className="agent-kv"><span>Discount Band</span><strong>{strategy.discount_band || '—'}</strong></div>
+              <div className="agent-kv"><span>Suggested List Price</span><strong>{strategy.suggested_list_price != null ? `AED ${strategy.suggested_list_price}` : '—'}</strong></div>
+              <div className="agent-kv"><span>Floor Price</span><strong>{strategy.floor_price != null ? `AED ${strategy.floor_price}` : '—'}</strong></div>
+              <div className="agent-kv"><span>Price Review</span><strong>{strategy?.pricing_recommendation?.review_status || 'PENDING_REVIEW'}</strong></div>
               <div className="agent-kv">
                 <span>Escalation</span>
                 <span className={`agent-badge agent-badge--${escColor}`}>{escalation}</span>
               </div>
               <div className="agent-kv"><span>Next Action</span><strong>{strategy.next_action || '—'}</strong></div>
+            </div>
+          )}
+
+          {strategy?.pricing_recommendation && (
+            <div className="agent-output-card agent-output-card--full">
+              <h3>Pricing Recommendation</h3>
+              <div className="agent-kv"><span>Selected Strategy</span><strong>{strategy.pricing_recommendation.selected_strategy || 'discount_tiering'}</strong></div>
+              <div className="agent-kv"><span>Historical Reference</span><strong>{strategy.pricing_recommendation.historical_reference_price != null ? `AED ${strategy.pricing_recommendation.historical_reference_price}` : '—'}</strong></div>
+              <div className="agent-kv"><span>Comparable Reference</span><strong>{strategy.pricing_recommendation.comparable_reference_price != null ? `AED ${strategy.pricing_recommendation.comparable_reference_price}` : '—'}</strong></div>
+              <div className="agent-kv"><span>Cost Reference</span><strong>{strategy.pricing_recommendation.cost_reference_price != null ? `AED ${strategy.pricing_recommendation.cost_reference_price}` : '—'}</strong></div>
+              <div className="agent-table-wrap" style={{ marginTop: 10 }}>
+                <table className="agent-table">
+                  <thead>
+                    <tr>
+                      <th>Pricing Strategy</th>
+                      <th>List Price (AED)</th>
+                      <th>Floor Price (AED)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.entries(strategy.pricing_recommendation.strategies || {}).map(([key, value]) => (
+                      <tr key={key}>
+                        <td>{value?.name || key}</td>
+                        <td>{value?.recommended_list_price ?? 'Not Available'}</td>
+                        <td>{value?.floor_price ?? 'Not Available'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {canApprovePricing ? (
+                <div style={{ marginTop: 12 }}>
+                  <div className="agent-input-row" style={{ marginBottom: 8 }}>
+                    <select
+                      className="agent-input"
+                      value={pricingReview.selectedStrategy}
+                      onChange={(e) => {
+                        const nextStrategy = e.target.value;
+                        const nextBlock = strategy.pricing_recommendation.strategies?.[nextStrategy] || {};
+                        setPricingReview((prev) => ({
+                          ...prev,
+                          selectedStrategy: nextStrategy,
+                          recommendedListPrice: String(nextBlock.recommended_list_price ?? prev.recommendedListPrice ?? ''),
+                          floorPrice: String(nextBlock.floor_price ?? prev.floorPrice ?? ''),
+                        }));
+                      }}
+                    >
+                      {Object.keys(strategy.pricing_recommendation.strategies || {}).map((key) => (
+                        <option key={key} value={key}>{strategy.pricing_recommendation.strategies?.[key]?.name || key}</option>
+                      ))}
+                    </select>
+                    <input
+                      className="agent-input"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      placeholder="Recommended list price"
+                      value={pricingReview.recommendedListPrice}
+                      onChange={(e) => setPricingReview((prev) => ({ ...prev, recommendedListPrice: e.target.value }))}
+                    />
+                    <input
+                      className="agent-input"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      placeholder="Floor price"
+                      value={pricingReview.floorPrice}
+                      onChange={(e) => setPricingReview((prev) => ({ ...prev, floorPrice: e.target.value }))}
+                    />
+                  </div>
+                  <textarea
+                    className="agent-input"
+                    rows={3}
+                    placeholder="Review notes (optional)"
+                    value={pricingReview.notes}
+                    onChange={(e) => setPricingReview((prev) => ({ ...prev, notes: e.target.value }))}
+                  />
+                  <div style={{ marginTop: 8 }}>
+                    <button
+                      className="agent-button"
+                      onClick={onSavePricingReview}
+                      disabled={reviewSaving || loading}
+                    >
+                      {reviewSaving ? 'Saving Review…' : 'Approve & Save Pricing'}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <p className="agent-reasoning" style={{ marginTop: 10 }}>
+                  Pricing can be edited and approved only by users with strategy approval permissions.
+                </p>
+              )}
             </div>
           )}
 

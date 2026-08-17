@@ -1,3 +1,4 @@
+/* eslint-disable react-refresh/only-export-components */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { fetchCurrentUser, loginUser } from '../services/api';
 import { hasFeatureAccess } from '../auth/permissions';
@@ -78,6 +79,11 @@ export const AuthProvider = ({ children }) => {
     clearAuth();
   }, [clearAuth]);
 
+  const setSessionUser = useCallback((nextUser) => {
+    if (!token || !nextUser) return;
+    persistAuth(token, nextUser);
+  }, [persistAuth, token]);
+
   const hasFeature = useCallback((feature) => hasFeatureAccess(user, feature), [user]);
 
   const value = useMemo(() => ({
@@ -87,8 +93,9 @@ export const AuthProvider = ({ children }) => {
     isAuthenticated: Boolean(user && token),
     login,
     logout,
+    setSessionUser,
     hasFeature,
-  }), [user, token, isLoading, login, logout, hasFeature]);
+  }), [user, token, isLoading, login, logout, setSessionUser, hasFeature]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };

@@ -78,6 +78,21 @@ export const fetchCurrentUser = async (token) => {
   }
 };
 
+export const updateMyProfile = async (payload) => {
+  const res = await fetch(`${API_BASE}/me`, {
+    method: 'PUT',
+    headers: withAuthHeaders(getStoredToken()),
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Failed to update profile'));
+  }
+
+  return res.json();
+};
+
 export const fetchInventory = async (page = 1, limit = 50, search = '', subsidiary = '') => {
   try {
     const response = await fetch(`${API_URL}/inventory?page=${page}&limit=${limit}&search=${encodeURIComponent(search)}&subsidiary=${encodeURIComponent(subsidiary)}`, {
@@ -629,6 +644,28 @@ export const generateStrategy = async (classification) => {
     return await res.json();
   } catch (e) {
     console.error('Error generating strategy:', e);
+    return { error: e.message };
+  }
+};
+
+export const reviewStrategyPricing = async (classification, strategy, pricingReview) => {
+  try {
+    const res = await fetch(`${API_URL}/strategy/review-pricing`, {
+      method: 'POST',
+      headers: withAuthHeaders(getStoredToken()),
+      body: JSON.stringify({
+        classification,
+        strategy,
+        pricing_review: pricingReview || {},
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => null);
+      throw new Error(parseApiError(body, 'Pricing review failed'));
+    }
+    return await res.json();
+  } catch (e) {
+    console.error('Error reviewing strategy pricing:', e);
     return { error: e.message };
   }
 };

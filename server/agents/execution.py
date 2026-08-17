@@ -243,6 +243,26 @@ def generate_execution_plan(
         temperature=0.3,
     )
     result = extract_json(resp.choices[0].message.content)
+    if not isinstance(result, dict):
+      result = {}
+    pricing = strategy.get("pricing_recommendation") if isinstance(strategy.get("pricing_recommendation"), dict) else {}
+    list_price = pricing.get("recommended_list_price") or strategy.get("suggested_list_price")
+    floor_price = pricing.get("floor_price") or strategy.get("floor_price")
+    currency = pricing.get("currency") or "AED"
+    result_listing = result.get("listing_content") if isinstance(result, dict) and isinstance(result.get("listing_content"), dict) else {}
+    if list_price not in (None, ""):
+      result_listing.setdefault(
+        "suggested_price",
+        f"{currency} {list_price} (floor {currency} {floor_price if floor_price not in (None, '') else 'N/A'})",
+      )
+    if list_price not in (None, "") or floor_price not in (None, ""):
+      result_listing["pricing_recommendation"] = {
+        "currency": currency,
+        "recommended_list_price": list_price,
+        "floor_price": floor_price,
+        "review_status": pricing.get("review_status") or "PENDING_REVIEW",
+      }
+    result["listing_content"] = result_listing
     result["sample_customers"] = customers[:3]
     return result
 

@@ -52,6 +52,11 @@ const emptyForm = {
   phone: '',
   email: '',
   designation: '',
+  company_name: '',
+  profile_preferences: {
+    twoFactor: false,
+    emailAlerts: false,
+  },
   role: 'operator',
   password: '',
   confirmPassword: '',
@@ -105,12 +110,20 @@ const UserManagementPage = () => {
 
   const openEdit = (user) => {
     const permissionByModule = new Map((user.permission_rows || []).map((p) => [p.module_name, p]));
+    const prefs = user.profile_preferences && typeof user.profile_preferences === 'object'
+      ? user.profile_preferences
+      : {};
     setForm({
       id: user.id,
       name: user.name || '',
       phone: user.phone || '',
       email: user.email || '',
       designation: user.designation || '',
+      company_name: user.company_name || '',
+      profile_preferences: {
+        twoFactor: Boolean(prefs.twoFactor),
+        emailAlerts: Boolean(prefs.emailAlerts),
+      },
       role: user.role || 'operator',
       password: '',
       confirmPassword: '',
@@ -180,6 +193,11 @@ const UserManagementPage = () => {
       phone: form.phone.trim(),
       email: form.email.trim().toLowerCase(),
       designation: form.designation.trim(),
+      company_name: form.company_name.trim(),
+      profile_preferences: {
+        twoFactor: Boolean(form.profile_preferences?.twoFactor),
+        emailAlerts: Boolean(form.profile_preferences?.emailAlerts),
+      },
       role: form.role,
       is_active: Boolean(form.is_active),
       permissions: form.permissions,
@@ -249,6 +267,7 @@ const UserManagementPage = () => {
                 <th>Phone</th>
                 <th>Email</th>
                 <th>Designation</th>
+                <th>Company</th>
                 <th>Status</th>
                 <th>Permissions</th>
                 <th>Actions</th>
@@ -257,11 +276,11 @@ const UserManagementPage = () => {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan="7" className="text-center py-8">Loading users...</td>
+                  <td colSpan="8" className="text-center py-8">Loading users...</td>
                 </tr>
               ) : users.length === 0 ? (
                 <tr>
-                  <td colSpan="7" className="text-center py-8">No users found.</td>
+                  <td colSpan="8" className="text-center py-8">No users found.</td>
                 </tr>
               ) : (
                 users.map((user) => (
@@ -270,6 +289,7 @@ const UserManagementPage = () => {
                     <td>{user.phone || '—'}</td>
                     <td>{user.email}</td>
                     <td>{user.designation}</td>
+                    <td>{user.company_name || '—'}</td>
                     <td>
                       <span className={`badge status-${user.is_active ? 'active' : 'inactive'}`}>
                         {user.is_active ? 'Active' : 'Inactive'}
@@ -367,6 +387,10 @@ const UserManagementPage = () => {
                 <input className="add-form-input" value={form.designation} onChange={(e) => setForm((prev) => ({ ...prev, designation: e.target.value }))} />
               </div>
               <div className="add-form-group">
+                <label className="add-form-label">Company Name</label>
+                <input className="add-form-input" value={form.company_name} onChange={(e) => setForm((prev) => ({ ...prev, company_name: e.target.value }))} />
+              </div>
+              <div className="add-form-group">
                 <label className="add-form-label">Role *</label>
                 <select
                   className="add-form-input"
@@ -386,6 +410,38 @@ const UserManagementPage = () => {
                 <label className="add-form-label">Confirm Password {form.id ? '(optional)' : '*'}</label>
                 <input type="password" className="add-form-input" value={form.confirmPassword} onChange={(e) => setForm((prev) => ({ ...prev, confirmPassword: e.target.value }))} />
               </div>
+            </div>
+
+            <div style={{ marginBottom: 16 }}>
+              <h3 style={{ marginBottom: 8, fontSize: '1rem' }}>Profile Preferences</h3>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, marginRight: 20 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.profile_preferences?.twoFactor)}
+                  onChange={(e) => setForm((prev) => ({
+                    ...prev,
+                    profile_preferences: {
+                      ...(prev.profile_preferences || {}),
+                      twoFactor: e.target.checked,
+                    },
+                  }))}
+                />
+                Two-Factor Authentication
+              </label>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.profile_preferences?.emailAlerts)}
+                  onChange={(e) => setForm((prev) => ({
+                    ...prev,
+                    profile_preferences: {
+                      ...(prev.profile_preferences || {}),
+                      emailAlerts: e.target.checked,
+                    },
+                  }))}
+                />
+                Email Notifications
+              </label>
             </div>
 
             {form.id && (

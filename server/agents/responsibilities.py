@@ -489,8 +489,11 @@ def build_responsibility_bundle(
     listing = e.get("listing_content", {}) or {}
 
     disc_low, disc_high, disc_band = _extract_discount_band(s)
-    min_price = round(avg_cost * (1 - (disc_high / 100.0)), 2)
-    max_price = round(avg_cost * (1 - (disc_low / 100.0)), 2)
+    pricing_rec = s.get("pricing_recommendation") if isinstance(s.get("pricing_recommendation"), dict) else {}
+    selected_strategy_key = str(pricing_rec.get("selected_strategy") or "discount_tiering")
+    selected_strategy = pricing_rec.get("strategies", {}).get(selected_strategy_key, {}) if isinstance(pricing_rec.get("strategies"), dict) else {}
+    min_price = float(selected_strategy.get("floor_price") or pricing_rec.get("floor_price") or round(avg_cost * (1 - (disc_high / 100.0)), 2))
+    max_price = float(selected_strategy.get("recommended_list_price") or pricing_rec.get("recommended_list_price") or round(avg_cost * (1 - (disc_low / 100.0)), 2))
     if min_price > max_price:
         min_price, max_price = max_price, min_price
 
@@ -552,11 +555,17 @@ def build_responsibility_bundle(
             },
             "pricing_suggestions": {
                 "discount_band": disc_band,
+                "pricing_strategy": selected_strategy.get("name") or selected_strategy_key,
                 "suggested_unit_price_band": {
                     "min": min_price,
                     "max": max_price,
                     "currency": "AED",
                 },
+                "recommended_list_price": round(max_price, 2),
+                "floor_price": round(min_price, 2),
+                "review_status": pricing_rec.get("review_status") or "PENDING_REVIEW",
+                "review_required": bool(pricing_rec.get("review_required", True)),
+                "strategy_options": pricing_rec.get("strategies") if isinstance(pricing_rec.get("strategies"), dict) else {},
                 "pricing_basis": {
                     "age_bucket": c.get("age_bucket"),
                     "buyer_segment": segment,

@@ -74,6 +74,12 @@ _MARKETPLACE_MAP = {
     "Liquidation": ["Abraa.com", "Auction Platform"],
 }
 
+_PRICING_STRATEGY_OPTIONS = [
+    "discount_tiering",
+    "bulk_lot",
+    "clearance",
+]
+
 _CANONICAL_STRATEGIES = {
         "DIRECT_BUYER",
         "EXPORTER",
@@ -202,6 +208,125 @@ def _coerce_confidence_ratio(value: Any, default: float = 0.0) -> float:
     if n > 1.0:
         n = n / 100.0
     return max(0.0, min(1.0, n))
+
+
+def _round_money(value: Any) -> float:
+    return round(_parse_float(value), 2)
+
+
+def _condition_multiplier(condition: str) -> float:
+    text = (condition or "").lower()
+    if any(token in text for token in ["damaged", "obsolete", "scrap", "write-off", "bad"]):
+        return 0.72
+    if any(token in text for token in ["slow", "aging", "old"]):
+        return 0.86
+    if any(token in text for token in ["new", "active", "good"]):
+        return 1.0
+    return 0.92
+
+
+def _clearance_factor(age_days: int | None) -> float:
+    if not isinstance(age_days, int):
+        return 0.90
+    if age_days >= 730:
+        return 0.70
+    if age_days >= 365:
+        return 0.80
+    if age_days >= 180:
+        return 0.88
+    return 0.95
+
+
+def _safe_floor_from_cost(avg_cost: float) -> float:
+    if avg_cost <= 0:
+        return 0.0
+    return _round_money(avg_cost * 0.82)
+
+
+def _build_pricing_recommendation(
+    inputs: dict[str, Any],
+    strategy_name: str,
+    discount_min: int,
+    discount_max: int,
+) -> dict[str, Any]:
+    historical_unit_price = _parse_float(inputs.get("historical_unit_price"))
+    comparable_unit_price = _parse_float(inputs.get("comparable_unit_price"))
+    avg_cost = _parse_float(inputs.get("avg_cost"))
+    on_hand = _parse_float(inputs.get("on_hand"))
+    age_days = inputs.get("age_days")
+    condition = str(inputs.get("condition") or "Unknown")
+
+    anchors = [v for v in [historical_unit_price, comparable_unit_price, avg_cost] if v > 0]
+    baseline = sum(anchors) / len(anchors) if anchors else 0.0
+    if baseline <= 0:
+        baseline = avg_cost
+
+    condition_factor = _condition_multiplier(condition)
+    discount_mid_factor = 1.0 - ((discount_min + discount_max) / 200.0)
+    weighted_base = baseline * condition_factor * discount_mid_factor
+
+    discount_tier_price = max(_safe_floor_from_cost(avg_cost), _round_money(weighted_base))
+    bulk_lot_price = max(_safe_floor_from_cost(avg_cost), _round_money(discount_tier_price * (0.88 if on_hand >= 50 else 0.93)))
+    clearance_price = max(_safe_floor_from_cost(avg_cost), _round_money(discount_tier_price * _clearance_factor(age_days)))
+
+    floor_anchor = _safe_floor_from_cost(avg_cost)
+    floor_discount_tier = max(0.0, _round_money(discount_tier_price * 0.90), floor_anchor)
+    floor_bulk_lot = max(0.0, _round_money(bulk_lot_price * 0.90), floor_anchor)
+    floor_clearance = max(0.0, _round_money(clearance_price * 0.90), floor_anchor)
+
+    strategy_key = (strategy_name or "").strip().lower()
+    selected_strategy = "discount_tiering"
+    if strategy_key in {"liquidation", "scrap", "auction"}:
+        selected_strategy = "clearance"
+    elif strategy_key in {"bundle", "exporter"} or on_hand >= 75:
+        selected_strategy = "bulk_lot"
+
+    strategy_map = {
+        "discount_tiering": {
+            "name": "Discount Tiering",
+            "recommended_list_price": discount_tier_price,
+            "floor_price": floor_discount_tier,
+            "tiers": [
+                {"quantity_min": 1, "discount_pct": discount_min},
+                {"quantity_min": 10, "discount_pct": min(100, discount_min + 5)},
+                {"quantity_min": 25, "discount_pct": min(100, discount_max)},
+            ],
+        },
+        "bulk_lot": {
+            "name": "Bulk Lot",
+            "recommended_list_price": bulk_lot_price,
+            "floor_price": floor_bulk_lot,
+            "lot_size_hint": max(10, int(round(on_hand * 0.15))) if on_hand > 0 else 10,
+            "bulk_discount_pct": min(100, discount_max + 8),
+        },
+        "clearance": {
+            "name": "Clearance",
+            "recommended_list_price": clearance_price,
+            "floor_price": floor_clearance,
+            "clearance_window_days": 14 if isinstance(age_days, int) and age_days >= 365 else 21,
+            "markdown_pct": min(100, discount_max + 12),
+        },
+    }
+
+    selected_block = strategy_map[selected_strategy]
+    return {
+        "currency": "AED",
+        "review_required": True,
+        "review_status": "PENDING_REVIEW",
+        "selected_strategy": selected_strategy,
+        "recommended_list_price": selected_block["recommended_list_price"],
+        "floor_price": selected_block["floor_price"],
+        "historical_reference_price": _round_money(historical_unit_price),
+        "comparable_reference_price": _round_money(comparable_unit_price),
+        "cost_reference_price": _round_money(avg_cost),
+        "basis": {
+            "age_days": age_days,
+            "condition": condition,
+            "discount_range_percent": {"min": discount_min, "max": discount_max},
+            "quantity_on_hand": _round_money(on_hand),
+        },
+        "strategies": strategy_map,
+    }
 
 
 def _to_canonical_strategy(value: Any, default_value: str = "MARKETPLACE") -> str:
@@ -481,6 +606,15 @@ def _merge_prompt_and_legacy(prompt_out: dict[str, Any], base: dict[str, Any], p
         "next_action": (prompt_out.get("next_actions") or [base.get("next_action") or "Manual review required."])[0],
         "approval_required": bool(prompt_out.get("approval_required")),
     })
+    out["available_pricing_strategies"] = list(_PRICING_STRATEGY_OPTIONS)
+    out["pricing_recommendation"] = _build_pricing_recommendation(
+        inputs=inputs,
+        strategy_name=title_strategy,
+        discount_min=min_pct,
+        discount_max=max_pct,
+    )
+    out["suggested_list_price"] = out["pricing_recommendation"]["recommended_list_price"]
+    out["floor_price"] = out["pricing_recommendation"]["floor_price"]
     return out
 
 
@@ -559,9 +693,28 @@ def _fetch_inventory_context(payload: dict[str, Any]) -> dict[str, Any]:
     )
     sales = sales_rows[0] if sales_rows else {}
 
+    comparables_rows = []
+    product_category = inventory.get("product_category")
+    product_segment = inventory.get("product_segment")
+    if product_category or product_segment:
+        comparables_rows = run_query(
+            """
+            SELECT AVG(NULLIF(REGEXP_REPLACE(COALESCE(avg_cost::text, '0'), '[^0-9.]', '', 'g'), '')::NUMERIC) AS comparable_avg_cost
+            FROM inventory_data
+            WHERE (
+                (product_category = %s AND %s IS NOT NULL)
+                OR (product_segment = %s AND %s IS NOT NULL)
+            )
+              AND item <> %s
+            """,
+            [product_category, product_category, product_segment, product_segment, inventory.get("item") or sku],
+        )
+    comparables = comparables_rows[0] if comparables_rows else {}
+
     return {
         "inventory": inventory,
         "sales": sales,
+        "comparables": comparables,
     }
 
 
@@ -569,6 +722,7 @@ def _normalise_inputs(payload: dict[str, Any]) -> dict[str, Any]:
     context = _fetch_inventory_context(payload)
     inventory = context.get("inventory") or {}
     sales = context.get("sales") or {}
+    comparables = context.get("comparables") or {}
     metrics = payload.get("metrics") or {}
 
     qty_90 = _parse_float(_coalesce(sales.get("qty_90"), metrics.get("qty_90"), payload.get("qty_90")))
@@ -602,6 +756,16 @@ def _normalise_inputs(payload: dict[str, Any]) -> dict[str, Any]:
         market_trend = "Unknown"
 
     avg_cost = _parse_float(_coalesce(inventory.get("avg_cost"), payload.get("avg_cost"), metrics.get("avg_cost")))
+    historical_unit_price = _parse_float(payload.get("historical_unit_price"))
+    if historical_unit_price <= 0 and qty_total > 0 and amount_total > 0:
+        historical_unit_price = _round_money(amount_total / qty_total)
+    comparable_unit_price = _parse_float(
+        _coalesce(
+            payload.get("comparable_unit_price"),
+            comparables.get("comparable_avg_cost"),
+            metrics.get("comparable_avg_cost"),
+        )
+    )
     total_cost = _parse_float(_coalesce(inventory.get("total_cost"), payload.get("total_cost"), metrics.get("value_at_risk")))
     on_hand = _parse_float(_coalesce(inventory.get("sum_on_hand"), payload.get("on_hand"), metrics.get("on_hand")))
     location = _coalesce(payload.get("warehouse_location"), inventory.get("location"), default="Unknown")
@@ -663,6 +827,8 @@ def _normalise_inputs(payload: dict[str, Any]) -> dict[str, Any]:
         "subsidiary": str(subsidiary),
         "on_hand": on_hand,
         "avg_cost": avg_cost,
+        "historical_unit_price": historical_unit_price,
+        "comparable_unit_price": comparable_unit_price,
         "raw_payload": payload,
     }
 
@@ -868,7 +1034,14 @@ def _build_strategy_record(payload: dict[str, Any]) -> dict[str, Any]:
     risk, risk_score = _risk_score(inputs)
     confidence = _confidence_score(inputs, strategy)
     discount_band = _discount_band(strategy, inputs)
+    discount_min, discount_max = _parse_percent_band(discount_band)
     urgency, escalation = _urgency_and_escalation(strategy, risk, inputs)
+    pricing_recommendation = _build_pricing_recommendation(
+        inputs=inputs,
+        strategy_name=strategy,
+        discount_min=discount_min,
+        discount_max=discount_max,
+    )
     storage_cost_text = f"{inputs.get('storage_cost'):.2f}" if inputs.get("storage_cost") is not None else "unknown"
     age_text = inputs.get("age_days") if inputs.get("age_days") is not None else "unknown"
 
@@ -911,12 +1084,16 @@ def _build_strategy_record(payload: dict[str, Any]) -> dict[str, Any]:
         "new_marketplaces": _MARKETPLACE_MAP[strategy],
         "marketplaces": _MARKETPLACE_MAP[strategy],
         "available_strategies": _STRATEGY_OPTIONS,
+        "available_pricing_strategies": _PRICING_STRATEGY_OPTIONS,
         "discount_band": discount_band,
         "new_discount_band": discount_band,
         "discount_range": {
-            "min_percent": _parse_percent_band(discount_band)[0],
-            "max_percent": _parse_percent_band(discount_band)[1],
+            "min_percent": discount_min,
+            "max_percent": discount_max,
         },
+        "pricing_recommendation": pricing_recommendation,
+        "suggested_list_price": pricing_recommendation["recommended_list_price"],
+        "floor_price": pricing_recommendation["floor_price"],
         "urgency": urgency,
         "escalation": escalation,
         "expected_recovery_percent": max(15, min(95, confidence + 5 - (20 if risk == "High" else 0))),

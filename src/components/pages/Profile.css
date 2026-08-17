@@ -175,3 +175,9 @@ input:checked + .slider:before {
   text-align: center;
   animation: fadeIn 0.3s;
 }
+
+.profile-error-message {
+  margin-top: 8px;
+  font-size: 0.82rem;
+  color: #dc2626;
+}
