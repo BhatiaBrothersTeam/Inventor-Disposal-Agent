@@ -224,7 +224,7 @@ export const validateAgentUploadRecords = (records, agentType) => {
   return { ok: true };
 };
 
-export const getAgentTemplateColumnsHint = (agentType) => {
+export const getAgentTemplateColumnsHint = () => {
   const baseHint = 'Mandatory: sku_code, display_name, subsidiary, agency_brand, sum_on_hand, avg_cost';
   return baseHint;
 };
