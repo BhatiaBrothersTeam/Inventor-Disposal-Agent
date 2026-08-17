@@ -138,6 +138,16 @@ const TEMPLATE_CONFIG = {
       },
     ],
   },
+  pricing: {
+    fileName: 'pricing-recommendation-upload-template.csv',
+    headers: ['sku_code', 'display_name', 'subsidiary', 'agency_brand', 'sum_on_hand', 'avg_cost', 'total_cost', 'age_days', 'product_category', 'condition'],
+    sampleRows: [{ sku_code: 'SKU-5100', display_name: 'Industrial Bearing', subsidiary: 'S01', agency_brand: 'NSK', sum_on_hand: 40, avg_cost: 125, total_cost: 5000, age_days: 420, product_category: 'Bearings', condition: 'Good' }],
+  },
+  marketplace: {
+    fileName: 'marketplace-recommendation-upload-template.csv',
+    headers: ['sku_code', 'display_name', 'subsidiary', 'agency_brand', 'sum_on_hand', 'avg_cost', 'total_cost', 'product_category', 'product_segment', 'country'],
+    sampleRows: [{ sku_code: 'SKU-6200', display_name: 'Hydraulic Pump', subsidiary: 'S12', agency_brand: 'Parker', sum_on_hand: 22, avg_cost: 1200, total_cost: 26400, product_category: 'Hydraulics', product_segment: 'Pumps', country: 'UAE' }],
+  },
 };
 
 const canonicalKey = (value) => String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');

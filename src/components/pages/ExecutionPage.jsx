@@ -10,6 +10,7 @@ import {
 } from '../../services/api';
 import { downloadAgentTemplateCsv, validateAgentUploadRecords } from '../../utils/agentUploadTemplates';
 import { downloadExcelFromRows, downloadPdfFromRows } from '../../utils/agentExport';
+import ClassificationControls from './ClassificationControls';
 import './AgentPages.css';
 
 const ExecutionPage = () => {
@@ -225,11 +226,13 @@ const ExecutionPage = () => {
   };
 
   return (
-    <div className="agent-page">
-      <div className="agent-header">
-        <h1>Execution Agent <span className="agent-version">v4.0 — Disposal Control Orchestrator</span></h1>
-        <p>Turns strategy decisions into live listings, outreach, and Master List updates.</p>
+    <div className="agent-page strategy-page agent-page--execution">
+      <div className="strategy-page__header">
+        <div><div className="strategy-page__eyebrow">Disposal Control Orchestrator</div><h1>Execution Agent</h1><p>Turns strategy decisions into live listings, outreach, and Master List updates.</p></div>
+        <span className="strategy-status"><span /> AI Agent Active</span>
       </div>
+
+      <ClassificationControls agentName="Execute" processingLabel="Building execution plan" />
 
       <div className="agent-input-card">
         <label className="agent-label">SKU / Item Code</label>
@@ -249,15 +252,13 @@ const ExecutionPage = () => {
         {error && <div className="agent-error">{error}</div>}
       </div>
 
-      <div className="agent-input-card" style={{ marginTop: 12 }}>
+      <div className="agent-input-card strategy-upload-card" style={{ marginTop: 12 }}>
         <label className="agent-label">Upload Inventory File (CSV / XLSX)</label>
-        <div className="agent-input-row">
-          <input
-            className="agent-input"
-            type="file"
-            accept=".csv,.xlsx,.xls"
-            onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
-          />
+        <div className="strategy-upload-zone">
+          <input id="execution-upload" type="file" accept=".csv,.xlsx,.xls" onChange={(e) => setUploadFile(e.target.files?.[0] || null)} />
+          <label htmlFor="execution-upload"><strong>{uploadFile?.name || 'Drop your inventory file here'}</strong><span>or click to browse CSV, XLSX or XLS</span></label>
+        </div>
+        <div className="agent-input-row strategy-upload-actions">
           <button className="agent-button" onClick={onProcessUpload} disabled={loading || !uploadFile}>
             {loading ? 'Processing…' : 'Upload & Generate Execution'}
           </button>

@@ -10,6 +10,7 @@ import {
   fetchSalesByRep, fetchSalesByBrand, fetchSalesTopItems,
   fetchSalesFilterOptions,
 } from '../../services/api';
+import { registerGeneratedReport } from '../../utils/reportRegistry';
 import './ExtraPages.css';
 
 const PALETTE = ['#0ea5e9','#14b8a6','#8b5cf6','#f59e0b','#ef4444','#10b981','#f97316','#3b82f6','#ec4899','#6366f1'];
@@ -472,7 +473,9 @@ export const DataInsights = () => {
     }
 
     const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16);
-    XLSX.writeFile(workbook, `data_insights_${stamp}.xlsx`);
+    const fileName = `data_insights_${stamp}.xlsx`;
+    XLSX.writeFile(workbook, fileName);
+    registerGeneratedReport({ name: fileName, source: 'Data Insights', format: 'XLSX' });
   };
 
   const toggleReport = (key) => {

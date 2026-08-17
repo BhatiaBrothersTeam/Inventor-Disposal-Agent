@@ -17,6 +17,8 @@ const MODULES = [
   { key: 'classification_agent', label: 'Classification Agent' },
   { key: 'strategy_agent', label: 'Strategy Agent' },
   { key: 'execution_agent', label: 'Execution Agent' },
+  { key: 'pricing_agent', label: 'Pricing Recommendation Agent' },
+  { key: 'marketplace_agent', label: 'Marketplace Recommendation Agent' },
   { key: 'notifications', label: 'Notifications' },
   { key: 'settings', label: 'Settings' },
   { key: 'user_management', label: 'User Management' },

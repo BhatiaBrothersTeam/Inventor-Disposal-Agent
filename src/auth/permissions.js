@@ -35,6 +35,8 @@ export const NAVIGATION_GROUPS = [
       { label: 'Classification', path: '/agent/classification', icon: 'Brain', feature: 'classification_agent.view' },
       { label: 'Strategy', path: '/agent/strategy', icon: 'Target', feature: 'strategy_agent.view' },
       { label: 'Execution', path: '/agent/execution', icon: 'Zap', feature: 'execution_agent.view' },
+      { label: 'Pricing Recommendations', path: '/agent/pricing', icon: 'TrendingUp', feature: 'pricing_agent.view' },
+      { label: 'Marketplace Recommendations', path: '/agent/marketplace', icon: 'Globe', feature: 'marketplace_agent.view' },
       { label: 'AI Assistant', path: '/ai-assistant', icon: 'Bot', feature: 'ai_assistant.view' },
     ],
   },

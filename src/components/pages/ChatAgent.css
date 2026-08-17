@@ -18,6 +18,25 @@
   flex-shrink: 0;
 }
 
+.strategy-agent-header {
+  padding: 18px 28px;
+  border-bottom-color: #dfe6ef;
+}
+
+.strategy-agent-header__actions {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.strategy-agent-header .strategy-page__eyebrow {
+  margin-bottom: 2px;
+}
+
+.strategy-agent-header .chat-title {
+  color: #10233f;
+}
+
 .chat-header-left {
   display: flex;
   align-items: center;
@@ -80,6 +99,64 @@
   border-bottom: 1px solid var(--border-color);
   flex-shrink: 0;
 }
+
+.chat-quick-actions-bar {
+  padding: 10px 28px;
+  background: #fff;
+  border-bottom-color: #dfe6ef;
+}
+
+.chat-history-btn--primary {
+  background: #e6fffb;
+  border-color: #99f6e4;
+  color: #0f766e;
+}
+
+.chat-history-btn--primary:hover {
+  background: #ccfbf1;
+  border-color: #5eead4;
+}
+
+.history-drawer-backdrop {
+  position: fixed;
+  z-index: 20;
+  inset: 0;
+  border: 0;
+  background: rgba(15, 35, 63, 0.22);
+}
+
+.history-drawer {
+  position: fixed;
+  z-index: 21;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  width: min(380px, 92vw);
+  flex-direction: column;
+  padding: 24px;
+  background: #fff;
+  border-left: 1px solid #dfe6ef;
+  box-shadow: -12px 0 30px rgba(15, 35, 63, 0.12);
+}
+
+.history-drawer__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.history-drawer__header h2 { margin: 4px 0; color: #10233f; font-size: 1.35rem; }
+.history-drawer__header p { margin: 0; color: #64748b; font-size: 0.82rem; }
+.history-drawer__close { border: 1px solid #cbd5e1; border-radius: 7px; padding: 7px 10px; background: #fff; color: #475569; font-size: 0.76rem; font-weight: 700; cursor: pointer; }
+.history-drawer__actions { display: grid; gap: 8px; padding: 18px 0; }
+.history-drawer__actions button { border: 1px solid #dbe3ec; border-radius: 8px; padding: 11px 12px; background: #f8fafc; color: #334155; text-align: left; font-size: 0.84rem; font-weight: 700; cursor: pointer; }
+.history-drawer__actions button:hover { border-color: #5eead4; background: #f0fdfa; color: #0f766e; }
+.history-drawer__search { display: grid; gap: 9px; padding-top: 18px; border-top: 1px solid #e2e8f0; }
+.history-drawer__search label { color: #475569; font-size: 0.76rem; font-weight: 700; }
 
 .chat-quick-actions-row {
   display: flex;
@@ -163,17 +240,17 @@
 .chat-body {
   flex: 1;
   overflow-y: auto;
-  padding: 24px 28px;
+  padding: 18px 28px 24px;
   display: flex;
   flex-direction: column;
 }
 
 /* ── Welcome screen ──────────────────────────────── */
 .chat-welcome {
-  margin: auto;
+  margin: 0 auto;
   text-align: center;
-  max-width: 600px;
-  padding: 40px 20px;
+  max-width: 720px;
+  padding: 28px 20px 18px;
 }
 
 .chat-welcome-icon {
@@ -204,31 +281,38 @@
 }
 
 .chat-suggestions {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
-  justify-content: center;
+  margin-top: 20px;
 }
 
-.suggestion-chip {
-  padding: 9px 16px;
-  border-radius: 20px;
-  border: 1px solid var(--border-color);
+.suggestion-card {
+  display: grid;
+  min-height: 82px;
+  grid-template-columns: auto 1fr;
+  gap: 10px;
+  align-items: start;
+  padding: 14px;
+  border: 1px solid #dbe3ec;
+  border-radius: 10px;
   background: #fff;
-  color: var(--text-main);
-  font-size: 0.84rem;
-  font-weight: 500;
+  color: #334155;
+  font-size: 0.82rem;
+  font-weight: 600;
   cursor: pointer;
-  transition: var(--transition-fast);
   text-align: left;
+  transition: border-color 0.15s, background 0.15s, transform 0.15s;
 }
 
-.suggestion-chip:hover {
-  border-color: var(--primary);
-  color: var(--primary);
-  background: #f0f9ff;
+.suggestion-card:hover {
+  border-color: #5eead4;
+  color: #0f766e;
+  background: #f0fdfa;
   transform: translateY(-1px);
 }
+
+.suggestion-card__index { color: #0ea5a4; font-size: 0.7rem; font-weight: 800; }
 
 /* ── Messages ─────────────────────────────────────── */
 .chat-messages {
@@ -407,8 +491,11 @@
 
 /* ── Footer / Input ──────────────────────────────── */
 .chat-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
   flex-shrink: 0;
-  padding: 16px 28px 20px;
+  padding: 10px 28px 14px;
   background: var(--bg-card);
   border-top: 1px solid var(--border-color);
 }
@@ -417,7 +504,7 @@
   display: flex;
   align-items: flex-end;
   gap: 10px;
-  max-width: 860px;
+  max-width: 980px;
   margin: 0 auto;
   background: #fff;
   border: 1.5px solid var(--border-color);
@@ -481,6 +568,44 @@
   color: var(--text-muted);
   margin: 10px auto 0;
   max-width: 860px;
+}
+
+@media (max-width: 720px) {
+  .chat-header,
+  .chat-quick-actions-bar,
+  .chat-body,
+  .chat-footer {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  .strategy-agent-header__actions {
+    gap: 8px;
+  }
+
+  .strategy-agent-header .strategy-status {
+    display: none;
+  }
+
+  .chat-suggestions {
+    grid-template-columns: 1fr;
+  }
+
+  .chat-sku-history-wrap {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .chat-sku-history-label,
+  .chat-sku-history-input,
+  .chat-history-search-btn {
+    grid-column: 1 / -1;
+  }
+
+  .message-thread,
+  .message-bubble {
+    max-width: calc(100vw - 74px) !important;
+  }
 }
 
 /* ── Message thread wrapper (bubble + disposal cards) ────────────────────── */

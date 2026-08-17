@@ -74,6 +74,8 @@ _PERMISSION_MODULES = [
     "classification_agent",
     "strategy_agent",
     "execution_agent",
+    "pricing_agent",
+    "marketplace_agent",
     "notifications",
     "settings",
     "system_settings",
@@ -88,6 +90,8 @@ _AGENT_UPLOAD_PERMISSION_MAP = {
     "strategy": "strategy_agent",
     "execution": "execution_agent",
     "assistant": "ai_assistant",
+    "pricing": "pricing_agent",
+    "marketplace": "marketplace_agent",
 }
 
 
@@ -1543,6 +1547,29 @@ def process_agent_upload(
                     or execution_result.get("timeline")
                     or ""
                 )
+            elif agent_name == "pricing":
+                classification = classify_inventory_record(normalized)
+                strategy_result = generate_strategy(classification)
+                output_payload = {
+                    "classification": classification,
+                    "pricing_recommendation": strategy_result.get("pricing_recommendation") or {},
+                    "strategy": strategy_result,
+                }
+                recommendation = str(
+                    (output_payload["pricing_recommendation"] or {}).get("selected_strategy")
+                    or "Pricing recommendation generated"
+                )
+            elif agent_name == "marketplace":
+                recommendation_result = build_marketplace_recommendation_agent(sku_value)
+                if recommendation_result.get("error"):
+                    raise ValueError(recommendation_result["error"])
+                output_payload = recommendation_result
+                marketplace = recommendation_result.get("marketplace_recommendation") or {}
+                recommendation = str(
+                    marketplace.get("primary_marketplace")
+                    or marketplace.get("recommended_platform")
+                    or "Marketplace recommendation generated"
+                )
             else:
                 prompt = _assistant_upload_prompt(raw_row, normalized)
                 prompt_with_context = f"{prompt}\n\nUploaded Row Data:\n{json.dumps(raw_row, default=str)}"
@@ -1959,6 +1986,22 @@ def strategy(body: StrategyRequest, authorization: Optional[str] = Header(defaul
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.post("/api/pricing-recommendation")
+def pricing_recommendation(body: StrategyRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    _require_permission(authorization, "pricing_agent", "add")
+    _validate_classification(body.classification)
+    try:
+        result = generate_strategy(body.classification)
+        return {
+            "sku": body.classification.get("sku") or body.classification.get("item"),
+            "classification": body.classification,
+            "pricing_recommendation": result.get("pricing_recommendation") or {},
+            "strategy": result,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.post("/api/strategy/review-pricing")
 def review_strategy_pricing(body: StrategyPricingReviewRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     reviewer = _require_permission(authorization, "strategy_agent", "approve")
@@ -2013,7 +2056,7 @@ def responsibilities(body: ResponsibilityRequest, authorization: Optional[str] =
 
 @app.post("/api/marketplace-recommendation")
 def marketplace_recommendation(body: ResponsibilityRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    _require_permission(authorization, "ai_assistant", "view")
+    _require_permission(authorization, "marketplace_agent", "view")
     if not body.sku.strip():
         raise HTTPException(status_code=400, detail="sku is required")
     try:

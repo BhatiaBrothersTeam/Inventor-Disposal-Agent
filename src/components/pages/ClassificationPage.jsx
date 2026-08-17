@@ -412,44 +412,44 @@ const ClassificationPage = () => {
   );
 
   return (
-    <div className="agent-page">
-      <div className="agent-header">
-        <h1>Classification Agent <span className="agent-version">v4.0</span></h1>
-        <p>Classify inventory by SKU, brand, or division with auditable metrics and tier-based outcomes.</p>
+    <div className="agent-page strategy-page agent-page--classification">
+      <div className="strategy-page__header">
+        <div><div className="strategy-page__eyebrow">Inventory Classification</div><h1>Classification Agent</h1><p>Classify inventory by SKU, brand, or subsidiary with auditable metrics and tier-based outcomes.</p></div>
+        <span className="strategy-status"><span /> AI Agent Active</span>
       </div>
 
-      <div className="agent-tabs">
+      <div className="strategy-mode-tabs classification-mode-tabs" role="tablist" aria-label="Classification mode">
         <button
-          className={`agent-tab ${mode === MODE.SKU ? 'agent-tab--active' : ''}`}
+          className={`agent-tab ${mode === MODE.SKU ? 'agent-tab--active is-active' : ''}`}
           onClick={() => resetAndSetMode(MODE.SKU)}
         >
-          Classify by SKU
+          Classification by SKU
         </button>
         <button
-          className={`agent-tab ${mode === MODE.BRAND ? 'agent-tab--active' : ''}`}
+          className={`agent-tab ${mode === MODE.BRAND ? 'agent-tab--active is-active' : ''}`}
           onClick={() => resetAndSetMode(MODE.BRAND)}
         >
-          Classify by Brand
+          Classification by Brand
         </button>
         <button
-          className={`agent-tab ${mode === MODE.SUBSIDIARY ? 'agent-tab--active' : ''}`}
+          className={`agent-tab ${mode === MODE.SUBSIDIARY ? 'agent-tab--active is-active' : ''}`}
           onClick={() => resetAndSetMode(MODE.SUBSIDIARY)}
         >
-          Classify by Subsidiary
+          Classification by Subsidiary
         </button>
         <button
-          className={`agent-tab ${mode === MODE.UPLOAD ? 'agent-tab--active' : ''}`}
+          className={`agent-tab ${mode === MODE.UPLOAD ? 'agent-tab--active is-active' : ''}`}
           onClick={() => resetAndSetMode(MODE.UPLOAD)}
         >
           Upload Inventory File
         </button>
       </div>
 
-      <div className="agent-input-card">
+      <div className="strategy-input-panel classification-input-panel">
         {mode === MODE.SKU && (
           <>
             <label className="agent-label">SKU / Item Code</label>
-            <div className="agent-input-row">
+            <div className="agent-input-row strategy-search-row">
               <input
                 className="agent-input"
                 type="text"
@@ -468,7 +468,7 @@ const ClassificationPage = () => {
         {mode === MODE.BRAND && (
           <>
             <label className="agent-label">Brand</label>
-            <div className="agent-input-row">
+            <div className="agent-input-row strategy-search-row">
               <select
                 className="agent-input"
                 value={brand}
@@ -489,7 +489,7 @@ const ClassificationPage = () => {
         {mode === MODE.SUBSIDIARY && (
           <>
             <label className="agent-label">Subsidiary</label>
-            <div className="agent-input-row">
+            <div className="agent-input-row strategy-search-row">
               <select
                 className="agent-input"
                 value={subsidiary}
@@ -510,13 +510,11 @@ const ClassificationPage = () => {
         {mode === MODE.UPLOAD && (
           <>
             <label className="agent-label">Inventory File (CSV / XLSX)</label>
-            <div className="agent-input-row">
-              <input
-                className="agent-input"
-                type="file"
-                accept=".csv,.xlsx,.xls"
-                onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
-              />
+            <div className="strategy-upload-zone">
+              <input id="classification-upload" type="file" accept=".csv,.xlsx,.xls" onChange={(e) => setUploadFile(e.target.files?.[0] || null)} />
+              <label htmlFor="classification-upload"><strong>{uploadFile?.name || 'Drop your inventory file here'}</strong><span>or click to browse CSV, XLSX or XLS</span></label>
+            </div>
+            <div className="agent-input-row strategy-upload-actions">
               <button className="agent-button" onClick={onClassifyUpload} disabled={loading || !uploadFile}>
                 {loading ? 'Processing…' : 'Upload & Classify'}
               </button>

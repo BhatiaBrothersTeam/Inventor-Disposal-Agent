@@ -12,6 +12,8 @@ import AddRecordPage from './components/pages/AddRecordPage';
 import ClassificationPage from './components/pages/ClassificationPage';
 import StrategyPage from './components/pages/StrategyPage';
 import ExecutionPage from './components/pages/ExecutionPage';
+import PricingRecommendationPage from './components/pages/PricingRecommendationPage';
+import MarketplaceRecommendationPage from './components/pages/MarketplaceRecommendationPage';
 import ChatAgent from './components/pages/ChatAgent';
 import LoginPage from './components/pages/LoginPage';
 import AccessDeniedPage from './components/pages/AccessDeniedPage';
@@ -44,6 +46,8 @@ function App() {
           <Route path="/agent/classification" element={withFeature('classification_agent.view', <ClassificationPage />)} />
           <Route path="/agent/strategy" element={withFeature('strategy_agent.view', <StrategyPage />)} />
           <Route path="/agent/execution" element={withFeature('execution_agent.view', <ExecutionPage />)} />
+          <Route path="/agent/pricing" element={withFeature('pricing_agent.view', <PricingRecommendationPage />)} />
+          <Route path="/agent/marketplace" element={withFeature('marketplace_agent.view', <MarketplaceRecommendationPage />)} />
           <Route path="/ai-assistant" element={withFeature('ai_assistant.view', <ChatAgent />)} />
           <Route path="/chat" element={<Navigate to="/ai-assistant" replace />} />
           <Route path="/settings" element={withFeature('settings.view', <Profile />)} />

@@ -715,6 +715,22 @@ export const generateMarketplaceRecommendation = async (sku) => {
   }
 };
 
+export const generatePricingRecommendation = async (classification) => {
+  try {
+    const res = await fetch(`${API_URL}/pricing-recommendation`, {
+      method: 'POST',
+      headers: withAuthHeaders(getStoredToken()),
+      body: JSON.stringify({ classification }),
+    });
+    const payload = await res.json().catch(() => null);
+    if (!res.ok) return { error: parseApiError(payload, 'Pricing recommendation generation failed') };
+    return payload;
+  } catch (e) {
+    console.error('Error generating pricing recommendation:', e);
+    return { error: e.message || 'Pricing recommendation generation failed' };
+  }
+};
+
 export const fetchNotifications = async () => {
   try {
     const res = await fetch(`${API_URL}/notifications`, {

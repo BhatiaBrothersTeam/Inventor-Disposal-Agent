@@ -14,6 +14,7 @@ import {
   Brain,
   Target,
   Zap,
+  Globe,
   ShieldCheck
 } from 'lucide-react';
 import { NAVIGATION_GROUPS } from '../../auth/permissions';
@@ -38,6 +39,7 @@ const Sidebar = ({ isOpen, onNavigate }) => {
     Brain,
     Target,
     Zap,
+    Globe,
     Bot,
     ShieldCheck,
   };

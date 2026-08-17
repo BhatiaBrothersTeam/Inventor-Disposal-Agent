@@ -199,6 +199,22 @@
   transition: color var(--transition-fast);
 }
 
+
+.report-remove-btn {
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  padding: 5px 9px;
+  background: #fff;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.report-remove-btn:hover {
+  border-color: #fca5a5;
+  background: #fef2f2;
+  color: #b91c1c;
+}
 .back-btn:hover {
   color: var(--secondary);
 }

@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Send, Bot, User, Sparkles, Trash2, Copy, Check, AlertTriangle, TrendingDown, Target, Zap, BarChart2 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { downloadExcelFromRows, downloadPdfFromRows } from '../../utils/agentExport';
+import ClassificationControls from './ClassificationControls';
 import './ChatAgent.css';
 
 const API_URL = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api').replace(/\/$/, '');
@@ -256,6 +257,7 @@ const ChatAgent = () => {
   const [copiedIndex, setCopiedIndex] = useState(null);
   const [skuHistoryQuery, setSkuHistoryQuery] = useState('');
   const [historyContext, setHistoryContext] = useState('auto');
+  const [historyOpen, setHistoryOpen] = useState(false);
   const bottomRef = useRef(null);
   const textareaRef = useRef(null);
   const abortRef = useRef(null);
@@ -378,36 +380,33 @@ const ChatAgent = () => {
   return (
     <div className="chat-page">
       {/* Header */}
-      <div className="chat-header">
+      <div className="chat-header strategy-agent-header">
         <div className="chat-header-left">
           <div className="chat-avatar-header">
             <Bot size={22} />
           </div>
           <div>
+            <div className="strategy-page__eyebrow">AI Disposal Workspace</div>
             <h1 className="chat-title">AI Inventory Assistant</h1>
             <p className="chat-subtitle">Powered by Claude/OpenAI · Ask anything or run a Disposal Analysis on any item</p>
           </div>
         </div>
-        {messages.length > 0 && (
-          <button className="chat-clear-btn" onClick={clearChat}>
-            <Trash2 size={15} />
-            Clear chat
-          </button>
-        )}
+        <div className="strategy-agent-header__actions">
+          <span className="strategy-status"><span /> AI Agent Active</span>
+          {messages.length > 0 && (
+            <button className="chat-clear-btn" onClick={clearChat}>
+              <Trash2 size={15} />
+              Clear chat
+            </button>
+          )}
+        </div>
       </div>
+
+      <ClassificationControls agentName="Assistant" processingLabel="Analyzing inventory context" />
 
       <div className="chat-quick-actions-bar">
         <div className="chat-quick-actions-row">
-          {HISTORY_ACTIONS.map((action) => (
-            <button
-              key={action.key}
-              className="chat-history-btn"
-              onClick={() => triggerHistoryAction(action.prompt)}
-              disabled={loading}
-            >
-              {action.label}
-            </button>
-          ))}
+          <button className="chat-history-btn chat-history-btn--primary" onClick={() => setHistoryOpen(true)} disabled={loading}>History</button>
           {messages.length > 0 && (
             <>
               <button className="chat-history-btn" onClick={onExportExcel} disabled={loading}>Export Excel</button>
@@ -415,9 +414,8 @@ const ChatAgent = () => {
             </>
           )}
         </div>
-
         <div className="chat-sku-history-wrap">
-          <span className="chat-sku-history-label">SKU History</span>
+          <span className="chat-sku-history-label">Search history</span>
           <select
             className="chat-history-context"
             value={historyContext}
@@ -447,6 +445,29 @@ const ChatAgent = () => {
         </div>
       </div>
 
+      {historyOpen && (
+        <>
+          <button className="history-drawer-backdrop" aria-label="Close history" onClick={() => setHistoryOpen(false)} />
+          <aside className="history-drawer" aria-label="Agent history">
+            <div className="history-drawer__header">
+              <div><span className="strategy-page__eyebrow">Activity</span><h2>History</h2><p>Open a saved view or search by SKU.</p></div>
+              <button className="history-drawer__close" onClick={() => setHistoryOpen(false)}>Close</button>
+            </div>
+            <div className="history-drawer__actions">
+              {HISTORY_ACTIONS.map((action) => <button key={action.key} onClick={() => { triggerHistoryAction(action.prompt); setHistoryOpen(false); }} disabled={loading}>{action.label}</button>)}
+            </div>
+            <div className="history-drawer__search">
+              <label htmlFor="drawer-history-context">Agent context</label>
+              <select id="drawer-history-context" className="chat-history-context" value={historyContext} onChange={(e) => setHistoryContext(e.target.value)} disabled={loading}>
+                {HISTORY_CONTEXTS.map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
+              </select>
+              <input className="chat-sku-history-input" type="text" placeholder="SKU or item code" value={skuHistoryQuery} onChange={(e) => setSkuHistoryQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && triggerSkuHistorySearch()} disabled={loading} />
+              <button className="chat-history-search-btn" onClick={() => { triggerSkuHistorySearch(); setHistoryOpen(false); }} disabled={loading || !skuHistoryQuery.trim()}>Search History</button>
+            </div>
+          </aside>
+        </>
+      )}
+
       {/* Messages area */}
       <div className="chat-body">
         {messages.length === 0 ? (
@@ -457,9 +478,10 @@ const ChatAgent = () => {
             <h2>How can I help you today?</h2>
             <p>Ask about inventory, customers, suppliers or sales data — or request a full <strong>disposal analysis</strong> for any slow-moving item.</p>
             <div className="chat-suggestions">
-              {SUGGESTIONS.map((s) => (
-                <button key={s} className="suggestion-chip" onClick={() => sendMessage(s)}>
-                  {s}
+              {SUGGESTIONS.slice(0, 4).map((s, index) => (
+                <button key={s} className="suggestion-card" onClick={() => sendMessage(s)}>
+                  <span className="suggestion-card__index">0{index + 1}</span>
+                  <span>{s}</span>
                 </button>
               ))}
             </div>

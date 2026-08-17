@@ -3,6 +3,7 @@ import * as XLSX from 'xlsx';
 import GenericListView from './GenericListView';
 import { fetchSuppliers, fetchCustomers, fetchLeads, uploadLeads, fetchSales, fetchSalesKPIs, fetchSalesFilterOptions } from '../../services/api';
 import './ExtraPages.css';
+import { getGeneratedReports, removeGeneratedReport, reportsUpdatedEvent } from '../../utils/reportRegistry';
 
 const CUSTOMER_COLS = [
   { key: 'customer_name', label: 'Company Name', render: (val) => <span className="font-medium">{val}</span> },
@@ -574,20 +575,39 @@ export const Leads = () => {
   );
 };
 
-export const Reports = () => (
-  <GenericListView 
-    title="System Reports" 
-    subtitle="Generated reports and exports"
-    moduleName="reports"
-    initialData={[
-      { id: 1, report: 'Q1 Sales Summary', date: '2026-04-01', size: '2.4 MB' },
-      { id: 2, report: 'Inventory Audit', date: '2026-03-15', size: '1.1 MB' }
-    ]}
-    columns={[
-      { key: 'report', label: 'Report Name', render: (v) => <span className="font-medium">{v}</span> },
-      { key: 'date', label: 'Generation Date' },
-      { key: 'size', label: 'File Size', render: (v) => <span className="badge">{v}</span> },
-      { key: 'actions', label: 'Actions' }
-    ]}
-  />
-);
+export const Reports = () => {
+  const [reports, setReports] = useState(getGeneratedReports);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [pageSize, setPageSize] = useState(10);
+  const [currentPage, setCurrentPage] = useState(1);
+
+  useEffect(() => {
+    const refresh = () => setReports(getGeneratedReports());
+    window.addEventListener(reportsUpdatedEvent, refresh);
+    return () => window.removeEventListener(reportsUpdatedEvent, refresh);
+  }, []);
+
+  const filteredReports = useMemo(() => reports.filter((report) =>
+    [report.name, report.source, report.format, report.size].join(' ').toLowerCase().includes(searchTerm.toLowerCase())
+  ), [reports, searchTerm]);
+  const totalPages = Math.ceil(filteredReports.length / pageSize);
+  const visibleReports = filteredReports.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+
+  useEffect(() => setCurrentPage(1), [searchTerm, pageSize]);
+
+  return (
+    <div className="inventory-container">
+      <div className="inventory-header">
+        <div><h1 className="inventory-title">System Reports</h1><p className="inventory-subtitle">Generated reports and exports from every AI agent</p></div>
+      </div>
+      <div className="inventory-card">
+        <div className="inventory-actions" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 16 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--text-muted)', fontSize: '0.9rem' }}><span>Show</span><select value={pageSize} onChange={(event) => setPageSize(Number(event.target.value))}><option value={10}>10</option><option value={25}>25</option><option value={50}>50</option></select><span>entries</span></div>
+          <div className="search-bar" style={{ margin: 0 }}><input placeholder="Search system reports..." value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} /></div>
+        </div>
+        <div className="table-responsive"><table className="inventory-table"><thead><tr><th>Report Name</th><th>Source</th><th>Generation Date</th><th>Format</th><th>File Size</th><th>Actions</th></tr></thead><tbody>{visibleReports.length > 0 ? visibleReports.map((report) => <tr key={report.id}><td><span className="font-medium">{report.name}</span></td><td>{report.source}</td><td>{new Date(report.generatedAt).toLocaleString()}</td><td><span className="badge">{report.format}</span></td><td>{report.size}</td><td><button className="report-remove-btn" onClick={() => removeGeneratedReport(report.id)} title="Remove report from this index">Remove</button></td></tr>) : <tr><td colSpan="6" className="text-center py-8">No generated reports found. Export a report from an AI agent to see it here.</td></tr>}</tbody></table></div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '16px 20px', borderTop: '1px solid var(--border-color)' }}><span style={{ color: 'var(--text-muted)', fontSize: '0.9rem' }}>Showing {filteredReports.length ? (currentPage - 1) * pageSize + 1 : 0} to {Math.min(currentPage * pageSize, filteredReports.length)} of {filteredReports.length} entries</span><div style={{ display: 'flex', gap: 8 }}><button className="secondary-btn" disabled={currentPage <= 1} onClick={() => setCurrentPage((page) => page - 1)}>Previous</button><span style={{ padding: '8px 12px' }}>Page {currentPage} of {totalPages || 1}</span><button className="secondary-btn" disabled={currentPage >= totalPages} onClick={() => setCurrentPage((page) => page + 1)}>Next</button></div></div>
+      </div>
+    </div>
+  );
+};
