@@ -20,6 +20,7 @@ const parseApiError = (payload, fallbackMessage) => {
 
 const API_URL = API_BASE;
 const TOKEN_KEY = 'inventory.auth.token';
+const DIVISION_KEY = 'inventory.active.division';
 
 const getStoredToken = () => {
   try {
@@ -27,6 +28,29 @@ const getStoredToken = () => {
   } catch {
     return null;
   }
+};
+
+// Division/Business tag applied to every shared-agent request.
+export const getActiveDivision = () => {
+  try {
+    return localStorage.getItem(DIVISION_KEY) || '';
+  } catch {
+    return '';
+  }
+};
+
+export const setActiveDivision = (division) => {
+  try {
+    if (division) localStorage.setItem(DIVISION_KEY, division);
+    else localStorage.removeItem(DIVISION_KEY);
+  } catch {
+    /* storage unavailable */
+  }
+};
+
+const withDivision = (body = {}) => {
+  const division = getActiveDivision();
+  return division ? { ...body, division } : body;
 };
 
 const withAuthHeaders = (token) => ({
@@ -490,7 +514,7 @@ export const classifyItem = async (sku) => {
     const res = await fetch(`${API_URL}/classify`, {
       method: 'POST',
       headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify({ sku }),
+      body: JSON.stringify(withDivision({ sku })),
     });
     if (!res.ok) throw new Error('Classification failed');
     return await res.json();
@@ -505,7 +529,7 @@ export const classifyBrand = async (brand) => {
     const res = await fetch(`${API_URL}/classify/brand`, {
       method: 'POST',
       headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify({ brand }),
+      body: JSON.stringify(withDivision({ brand })),
     });
     const payload = await res.json().catch(() => null);
     if (!res.ok) {
@@ -523,7 +547,7 @@ export const classifySubsidiary = async (subsidiary) => {
     const res = await fetch(`${API_URL}/classify/subsidiary`, {
       method: 'POST',
       headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify({ subsidiary }),
+      body: JSON.stringify(withDivision({ subsidiary })),
     });
     const payload = await res.json().catch(() => null);
     if (!res.ok) {
@@ -543,11 +567,11 @@ export const classifyUploadInventory = async (fileName, records, fileDetails = {
       'Content-Type': 'application/json',
       ...withAuthHeaders(getStoredToken()),
     },
-    body: JSON.stringify({
+    body: JSON.stringify(withDivision({
       file_name: fileName,
       records,
       file_details: fileDetails,
-    }),
+    })),
   });
 
   if (!res.ok) {
@@ -591,11 +615,11 @@ export const processAgentUpload = async (agentName, fileName, records, fileDetai
   const res = await fetch(`${API_URL}/agent-uploads/${encodeURIComponent(agentName)}`, {
     method: 'POST',
     headers: withAuthHeaders(getStoredToken()),
-    body: JSON.stringify({
+    body: JSON.stringify(withDivision({
       file_name: fileName,
       records,
       file_details: fileDetails,
-    }),
+    })),
   });
 
   if (!res.ok) {
@@ -638,7 +662,7 @@ export const generateStrategy = async (classification) => {
     const res = await fetch(`${API_URL}/strategy`, {
       method: 'POST',
       headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify({ classification }),
+      body: JSON.stringify(withDivision({ classification })),
     });
     if (!res.ok) throw new Error('Strategy generation failed');
     return await res.json();
@@ -653,11 +677,11 @@ export const reviewStrategyPricing = async (classification, strategy, pricingRev
     const res = await fetch(`${API_URL}/strategy/review-pricing`, {
       method: 'POST',
       headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify({
+      body: JSON.stringify(withDivision({
         classification,
         strategy,
         pricing_review: pricingReview || {},
-      }),
+      })),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => null);
@@ -675,7 +699,7 @@ export const executeStrategy = async (classification, strategy) => {
     const res = await fetch(`${API_URL}/execute`, {
       method: 'POST',
       headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify({ classification, strategy }),
+      body: JSON.stringify(withDivision({ classification, strategy })),
     });
     if (!res.ok) throw new Error('Execution plan generation failed');
     return await res.json();
@@ -690,7 +714,7 @@ export const generateResponsibilities = async (sku) => {
     const res = await fetch(`${API_URL}/responsibilities`, {
       method: 'POST',
       headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify({ sku }),
+      body: JSON.stringify(withDivision({ sku })),
     });
     if (!res.ok) throw new Error('Responsibilities generation failed');
     return await res.json();
@@ -705,7 +729,7 @@ export const generateMarketplaceRecommendation = async (sku) => {
     const res = await fetch(`${API_URL}/marketplace-recommendation`, {
       method: 'POST',
       headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify({ sku }),
+      body: JSON.stringify(withDivision({ sku })),
     });
     if (!res.ok) throw new Error('Marketplace recommendation generation failed');
     return await res.json();
@@ -720,7 +744,7 @@ export const generatePricingRecommendation = async (classification) => {
     const res = await fetch(`${API_URL}/pricing-recommendation`, {
       method: 'POST',
       headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify({ classification }),
+      body: JSON.stringify(withDivision({ classification })),
     });
     const payload = await res.json().catch(() => null);
     if (!res.ok) return { error: parseApiError(payload, 'Pricing recommendation generation failed') };
@@ -749,7 +773,7 @@ export const askAssistant = async (messages) => {
     const res = await fetch(`${API_URL}/chat`, {
       method: 'POST',
       headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify({ messages }),
+      body: JSON.stringify(withDivision({ messages })),
     });
 
     const contentType = res.headers.get('content-type') || '';
@@ -857,6 +881,93 @@ export const fetchAdminActivityLogs = async (limit = 100) => {
   if (!res.ok) {
     const body = await res.json().catch(() => null);
     throw new Error(parseApiError(body, 'Failed to load activity logs'));
+  }
+  return res.json();
+};
+
+// ─── Shared multi-division agent hub ────────────────────────────────────────
+
+const buildQuery = (params = {}) => {
+  const search = new URLSearchParams();
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== '') search.set(key, String(value));
+  });
+  const query = search.toString();
+  return query ? `?${query}` : '';
+};
+
+export const fetchDivisions = async () => {
+  const res = await fetch(`${API_URL}/divisions`, { headers: withAuthHeaders(getStoredToken()) });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Failed to load divisions'));
+  }
+  return res.json();
+};
+
+export const fetchAgentReportFilterOptions = async () => {
+  const res = await fetch(`${API_URL}/agent-reports/filter-options`, { headers: withAuthHeaders(getStoredToken()) });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Failed to load report filters'));
+  }
+  return res.json();
+};
+
+export const fetchAgentReports = async (filters = {}) => {
+  const res = await fetch(`${API_URL}/agent-reports${buildQuery(filters)}`, {
+    headers: withAuthHeaders(getStoredToken()),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Failed to load system reports'));
+  }
+  return res.json();
+};
+
+export const fetchAgentReport = async (reportId) => {
+  const res = await fetch(`${API_URL}/agent-reports/${reportId}`, {
+    headers: withAuthHeaders(getStoredToken()),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Failed to load report'));
+  }
+  return res.json();
+};
+
+export const createAgentReport = async (payload) => {
+  const res = await fetch(`${API_URL}/agent-reports`, {
+    method: 'POST',
+    headers: withAuthHeaders(getStoredToken()),
+    body: JSON.stringify(withDivision(payload)),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Failed to save report'));
+  }
+  return res.json();
+};
+
+export const deleteAgentReport = async (reportId) => {
+  const res = await fetch(`${API_URL}/agent-reports/${reportId}`, {
+    method: 'DELETE',
+    headers: withAuthHeaders(getStoredToken()),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Failed to delete report'));
+  }
+  return res.json();
+};
+
+export const fetchAgentActivity = async (filters = {}) => {
+  const res = await fetch(`${API_URL}/agent-activity${buildQuery(filters)}`, {
+    headers: withAuthHeaders(getStoredToken()),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(parseApiError(body, 'Failed to load agent history'));
   }
   return res.json();
 };

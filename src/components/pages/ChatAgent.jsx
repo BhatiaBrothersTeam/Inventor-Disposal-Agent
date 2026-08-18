@@ -363,7 +363,7 @@ const ChatAgent = () => {
       { header: 'Role', key: 'role' },
       { header: 'Type', key: 'response_type' },
       { header: 'Message', key: 'message' },
-    ]);
+    ], { agent: 'AI Assistant', agentKey: 'assistant', reportType: 'Assistant Chat Export' });
   };
 
   const onExportPdf = () => {
@@ -374,7 +374,7 @@ const ChatAgent = () => {
       { header: 'Role', key: 'role' },
       { header: 'Type', key: 'response_type' },
       { header: 'Message', key: 'message' },
-    ]);
+    ], { agent: 'AI Assistant', agentKey: 'assistant', reportType: 'Assistant Chat Export' });
   };
 
   return (

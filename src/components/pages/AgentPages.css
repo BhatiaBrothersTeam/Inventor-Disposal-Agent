@@ -647,6 +647,19 @@
 
 .strategy-batch-summary span { color: #64748b; }
 
+.strategy-panel-hint {
+  margin: 10px 0 0;
+  color: #64748b;
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
+.strategy-batch-summary--report {
+  border-left-color: #6366f1;
+  background: #eef2ff;
+  color: #3730a3;
+}
+
 .strategy-warning-panel {
   display: grid;
   gap: 4px;

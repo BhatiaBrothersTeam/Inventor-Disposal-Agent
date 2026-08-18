@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Edit, Eye, PlusCircle, Save, UserCog } from 'lucide-react';
-import { createUser, fetchUserPassword, fetchUsers, updateUser } from '../../services/api';
+import { createUser, fetchDivisions, fetchUserPassword, fetchUsers, updateUser } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import './Inventory.css';
 
@@ -55,6 +55,7 @@ const emptyForm = {
   email: '',
   designation: '',
   company_name: '',
+  divisions: [],
   profile_preferences: {
     twoFactor: false,
     emailAlerts: false,
@@ -77,10 +78,17 @@ const UserManagementPage = () => {
   const [form, setForm] = useState(emptyForm);
   const [passwordViewLoadingId, setPasswordViewLoadingId] = useState(null);
   const [passwordPreview, setPasswordPreview] = useState(null);
+  const [divisionOptions, setDivisionOptions] = useState([]);
 
   const canAddUsers = hasFeature('user_management.add');
   const canEditUsers = hasFeature('user_management.edit');
   const canViewPasswords = hasFeature('user_management.view');
+
+  useEffect(() => {
+    fetchDivisions()
+      .then((data) => setDivisionOptions(Array.isArray(data?.divisions) ? data.divisions : []))
+      .catch(() => setDivisionOptions([]));
+  }, []);
 
   const loadUsers = async () => {
     setLoading(true);
@@ -122,6 +130,7 @@ const UserManagementPage = () => {
       email: user.email || '',
       designation: user.designation || '',
       company_name: user.company_name || '',
+      divisions: Array.isArray(user.divisions) ? user.divisions : [],
       profile_preferences: {
         twoFactor: Boolean(prefs.twoFactor),
         emailAlerts: Boolean(prefs.emailAlerts),
@@ -196,6 +205,7 @@ const UserManagementPage = () => {
       email: form.email.trim().toLowerCase(),
       designation: form.designation.trim(),
       company_name: form.company_name.trim(),
+      divisions: Array.isArray(form.divisions) ? form.divisions : [],
       profile_preferences: {
         twoFactor: Boolean(form.profile_preferences?.twoFactor),
         emailAlerts: Boolean(form.profile_preferences?.emailAlerts),
@@ -391,6 +401,22 @@ const UserManagementPage = () => {
               <div className="add-form-group">
                 <label className="add-form-label">Company Name</label>
                 <input className="add-form-input" value={form.company_name} onChange={(e) => setForm((prev) => ({ ...prev, company_name: e.target.value }))} />
+              </div>
+              <div className="add-form-group">
+                <label className="add-form-label">Authorized Divisions</label>
+                <select
+                  multiple
+                  className="add-form-input"
+                  style={{ minHeight: 110 }}
+                  value={form.divisions}
+                  onChange={(e) => setForm((prev) => ({
+                    ...prev,
+                    divisions: Array.from(e.target.selectedOptions).map((option) => option.value),
+                  }))}
+                >
+                  {divisionOptions.map((item) => <option key={item} value={item}>{item}</option>)}
+                </select>
+                <small style={{ color: 'var(--text-muted)' }}>Leave empty to allow every division. Admins always see all divisions.</small>
               </div>
               <div className="add-form-group">
                 <label className="add-form-label">Role *</label>

@@ -207,7 +207,7 @@ const ExecutionPage = () => {
       { header: 'Next Action', key: 'next_action' },
       { header: 'Timeline', key: 'timeline' },
       { header: 'Escalation', key: 'escalation' },
-    ]);
+    ], { agent: 'Execution Agent', agentKey: 'execution', reportType: 'Execution Plan Export' });
   };
 
   const onExportPdf = () => {

@@ -306,7 +306,7 @@ const StrategyPage = () => {
       { header: 'Next Action', key: 'next_action' },
       { header: 'Risk Level', key: 'risk_level' },
       { header: 'Confidence Score', key: 'confidence_score' },
-    ]);
+    ], { agent: 'Strategy Agent', agentKey: 'strategy', reportType: 'Strategy Export' });
   };
 
   const onExportPdf = () => {
@@ -325,7 +325,7 @@ const StrategyPage = () => {
       { header: 'Next Action', key: 'next_action' },
       { header: 'Risk Level', key: 'risk_level' },
       { header: 'Confidence Score', key: 'confidence_score' },
-    ]);
+    ], { agent: 'Strategy Agent', agentKey: 'strategy', reportType: 'Strategy Export' });
   };
 
   const pricing = strategy?.pricing_recommendation || {};

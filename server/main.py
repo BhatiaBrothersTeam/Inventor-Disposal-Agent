@@ -19,10 +19,12 @@ try:
     from server.db import run_query
     from server.db import DatabaseUnavailableError
     from server import db
+    from server import agent_hub
 except ModuleNotFoundError:
     from db import run_query
     from db import DatabaseUnavailableError
     import db
+    import agent_hub
 
 try:
     from agents.orchestrator import run_orchestrator
@@ -84,7 +86,7 @@ _PERMISSION_MODULES = [
     "profile",
 ]
 
-_ALLOWED_USER_ROLES = {"admin", "manager", "operator", "viewer"}
+_ALLOWED_USER_ROLES = {"Admin", "Manager", "Operator", "Viewer"}
 
 _AGENT_UPLOAD_PERMISSION_MAP = {
     "strategy": "strategy_agent",
@@ -211,6 +213,48 @@ def _require_admin(authorization: Optional[str]) -> dict[str, Any]:
     return user
 
 
+def _agent_division(user: dict[str, Any], requested: Any = None, *payloads: Any) -> str:
+    """Resolve the Division/Business tag for any shared agent request."""
+    try:
+        return agent_hub.resolve_division(user, requested, *payloads)
+    except agent_hub.DivisionAccessError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+def _log_agent(
+    user: dict[str, Any],
+    agent_key: str,
+    division: str,
+    action: str,
+    *,
+    status: str = "Completed",
+    related_type: str = "",
+    related_id: Any = None,
+    report_id: Optional[int] = None,
+    details: Optional[dict[str, Any]] = None,
+) -> None:
+    agent_hub.log_agent_activity(
+        user=user,
+        agent_key=agent_key,
+        division=division,
+        action=action,
+        status=status,
+        related_type=related_type,
+        related_id=related_id,
+        report_id=report_id,
+        details=details,
+    )
+
+
+def _normalize_division_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        value = [part for part in value.split(",")]
+    if not isinstance(value, list):
+        return []
+    cleaned = [str(item).strip() for item in value if str(item or "").strip()]
+    return sorted(set(cleaned))
+
+
 def _hash_password(raw: str) -> str:
     # Intentionally storing plain text passwords per current project requirement.
     return raw
@@ -264,6 +308,7 @@ def _public_user(user: dict[str, str]) -> dict[str, Any]:
         "role": user.get("role", "user"),
         "is_active": bool(user.get("is_active", True)),
         "profile_preferences": user.get("profile_preferences") if isinstance(user.get("profile_preferences"), dict) else {},
+        "divisions": agent_hub.user_divisions({"role": user.get("role"), "divisions": user.get("divisions")}),
         "permissions": permissions,
         "permission_rows": permission_rows,
     }
@@ -283,7 +328,7 @@ def _create_access_token(user: dict[str, Any]) -> str:
 
 def _find_user_by_email(email: str) -> Optional[dict[str, Any]]:
     rows = run_query(
-        "SELECT id, name, phone, email, designation, company_name, profile_preferences, role, password_hash, is_active FROM users WHERE lower(email) = lower(%s) LIMIT 1",
+        "SELECT id, name, phone, email, designation, company_name, profile_preferences, divisions, role, password_hash, is_active FROM users WHERE lower(email) = lower(%s) LIMIT 1",
         [email],
     )
     return rows[0] if rows else None
@@ -291,7 +336,7 @@ def _find_user_by_email(email: str) -> Optional[dict[str, Any]]:
 
 def _find_user_by_id(user_id: int) -> Optional[dict[str, Any]]:
     rows = run_query(
-        "SELECT id, name, phone, email, designation, company_name, profile_preferences, role, password_hash, is_active FROM users WHERE id = %s LIMIT 1",
+        "SELECT id, name, phone, email, designation, company_name, profile_preferences, divisions, role, password_hash, is_active FROM users WHERE id = %s LIMIT 1",
         [user_id],
     )
     return rows[0] if rows else None
@@ -516,6 +561,7 @@ def startup_event() -> None:
     try:
         db.init_db()
         run_query(_CREATE_TABLES_SQL, fetch=False)
+        run_query(agent_hub.CREATE_TABLES_SQL, fetch=False)
     except DatabaseUnavailableError as exc:
         logger.warning("Starting API without database connectivity: %s", exc)
 
@@ -529,6 +575,7 @@ def shutdown_event() -> None:
 
 class ChatRequest(BaseModel):
     messages: list[dict[str, Any]]
+    division: str = ""
 
 
 class LoginRequest(BaseModel):
@@ -553,6 +600,7 @@ class LoginRequest(BaseModel):
 
 class ClassifyRequest(BaseModel):
     sku: str
+    division: str = ""
 
 
 class ClassifyUploadRequest(BaseModel):
@@ -573,6 +621,7 @@ class AgentUploadRequest(BaseModel):
     file_name: str
     records: list[dict[str, Any]]
     file_details: dict[str, Any] = {}
+    division: str = ""
 
     @field_validator("file_name")
     @classmethod
@@ -583,27 +632,53 @@ class AgentUploadRequest(BaseModel):
         return normalized
 
 
+class AgentReportRequest(BaseModel):
+    agent: str
+    report_name: str
+    division: str = ""
+    report_type: str = "Agent Output"
+    file_format: str = "XLSX"
+    file_size_bytes: int = 0
+    file_location: str = ""
+    status: str = "Completed"
+    payload: dict[str, Any] = {}
+    metadata: dict[str, Any] = {}
+
+    @field_validator("report_name")
+    @classmethod
+    def validate_report_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("report_name is required")
+        return normalized
+
+
 class BrandClassifyRequest(BaseModel):
     brand: str
+    division: str = ""
 
 
 class SubsidiaryClassifyRequest(BaseModel):
     subsidiary: str
+    division: str = ""
 
 
 class StrategyRequest(BaseModel):
     classification: dict[str, Any]
+    division: str = ""
 
 
 class StrategyPricingReviewRequest(BaseModel):
     classification: dict[str, Any]
     strategy: dict[str, Any]
     pricing_review: dict[str, Any] = {}
+    division: str = ""
 
 
 class ExecuteRequest(BaseModel):
     classification: dict[str, Any]
     strategy: dict[str, Any]
+    division: str = ""
 
 
 class ProfileUpdateRequest(BaseModel):
@@ -782,6 +857,7 @@ def _classify_inventory_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 class ResponsibilityRequest(BaseModel):
     sku: str
+    division: str = ""
 
 
 class AdminSettingUpdateRequest(BaseModel):
@@ -824,6 +900,7 @@ class UserCreateRequest(BaseModel):
     designation: str
     company_name: str = ""
     profile_preferences: dict[str, Any] = {}
+    divisions: list[str] = []
     role: str = "user"
     password: str
     is_active: bool = True
@@ -907,6 +984,7 @@ class UserUpdateRequest(BaseModel):
     designation: str
     company_name: str = ""
     profile_preferences: dict[str, Any] = {}
+    divisions: list[str] = []
     role: str = "user"
     is_active: bool = True
     password: Optional[str] = None
@@ -1072,18 +1150,22 @@ def logout(_: Optional[str] = Header(default=None)) -> dict[str, Any]:
 
 @app.post("/api/chat")
 def chat(body: ChatRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    _require_permission(authorization, "ai_assistant", "view")
+    user = _require_permission(authorization, "ai_assistant", "view")
     if not body.messages:
         raise HTTPException(status_code=400, detail="messages array is required")
+    division = _agent_division(user, body.division)
     try:
-        return run_orchestrator(body.messages)
+        result = run_orchestrator(body.messages)
+        _log_agent(user, "assistant", division, "assistant.chat", related_type="conversation")
+        return {**result, "division": division}
     except Exception as exc:
+        _log_agent(user, "assistant", division, "assistant.chat", status="Failed", details={"error": str(exc)})
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/classify")
 def classify(body: ClassifyRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    _require_permission(authorization, "classification_agent", "add")
+    user = _require_permission(authorization, "classification_agent", "add")
     if not body.sku.strip():
         raise HTTPException(status_code=400, detail="sku is required")
     try:
@@ -1091,16 +1173,27 @@ def classify(body: ClassifyRequest, authorization: Optional[str] = Header(defaul
         if "error" in result:
             # Keep response 200 so frontend can render a user-friendly empty-state
             # instead of surfacing a hard route-level 404 failure.
+            _log_agent(
+                user,
+                "classification",
+                _agent_division(user, body.division),
+                "classification.classify",
+                status="Failed",
+                related_type="sku",
+                related_id=body.sku,
+                details={"error": result["error"]},
+            )
             return {
                 "error": result["error"],
                 "suggestions": result.get("suggestions", []),
                 "sku": body.sku,
             }
+        division = _agent_division(user, body.division, result)
         metadata_payload = json.dumps({
             "metrics":      result.get("metrics"),
             "data_quality": result.get("data_quality"),
             "reasoning":    result.get("reasoning"),
-            "division":     result.get("division"),
+            "division":     division,
         })
         saved_rows = run_query(
             "INSERT INTO sku_classification (sku, item_name, classification, priority_score, age_bucket, metadata) VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
@@ -1113,7 +1206,16 @@ def classify(body: ClassifyRequest, authorization: Optional[str] = Header(defaul
                 metadata_payload,
             ],
         )
-        return {**result, "saved_record": saved_rows[0] if saved_rows else None}
+        _log_agent(
+            user,
+            "classification",
+            division,
+            "classification.classify",
+            related_type="sku",
+            related_id=result.get("sku"),
+            details={"tier": result.get("classification_tier")},
+        )
+        return {**result, "division": division, "saved_record": saved_rows[0] if saved_rows else None}
     except HTTPException:
         raise
     except Exception as exc:
@@ -1481,11 +1583,12 @@ def process_agent_upload(
     if not records:
         raise HTTPException(status_code=400, detail="records array is required")
     _validate_upload_template_records(records, agent_name)
+    division = _agent_division(user, body.division, records[0] if isinstance(records[0], dict) else None)
 
     batch_rows = run_query(
         """
-        INSERT INTO agent_upload_batches (agent_name, file_name, uploaded_by, total_records, status, file_details)
-        VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+        INSERT INTO agent_upload_batches (agent_name, file_name, uploaded_by, total_records, status, file_details, division)
+        VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)
         RETURNING *
         """,
         [
@@ -1495,6 +1598,7 @@ def process_agent_upload(
             len(records),
             "processing",
             _json_dumps(body.file_details or {}),
+            division,
         ],
     )
     batch = batch_rows[0]
@@ -1667,9 +1771,21 @@ def process_agent_upload(
         fetch=False,
     )
 
+    _log_agent(
+        user,
+        agent_name,
+        division,
+        f"{agent_name}.upload_processed",
+        status="Completed" if failed == 0 else "Completed with errors",
+        related_type="upload_batch",
+        related_id=batch_id,
+        details={"file_name": body.file_name, "processed": processed, "failed": failed},
+    )
+
     return {
         "batch_id": batch_id,
         "agent_name": agent_name,
+        "division": division,
         "file_name": body.file_name,
         "summary": summary,
         "results": results,
@@ -1683,17 +1799,24 @@ def list_agent_uploads(
     authorization: Optional[str] = Header(default=None),
 ) -> dict[str, Any]:
     module = _agent_upload_permission_module(agent_name)
-    _require_permission(authorization, module, "view")
+    user = _require_permission(authorization, module, "view")
+    allowed = agent_hub.user_divisions(user)
+    division_clause = ""
+    params: list[Any] = [agent_name]
+    if allowed:
+        placeholders = ", ".join(["%s"] * len(allowed))
+        division_clause = f" AND (division = %s OR division IN ({placeholders}))"
+        params.extend([agent_hub.ALL_DIVISIONS, *allowed])
     rows = run_query(
-        """
-        SELECT id, agent_name, file_name, uploaded_by, total_records, processed_records, failed_records,
+        f"""
+        SELECT id, agent_name, file_name, uploaded_by, division, total_records, processed_records, failed_records,
                status, file_details, summary, started_at, completed_at, created_at
         FROM agent_upload_batches
-        WHERE agent_name = %s
+        WHERE agent_name = %s{division_clause}
         ORDER BY created_at DESC
         LIMIT %s
         """,
-        [agent_name, limit],
+        [*params, limit],
     )
     return {"uploads": rows, "limit": limit}
 
@@ -1705,10 +1828,10 @@ def get_agent_upload_detail(
     authorization: Optional[str] = Header(default=None),
 ) -> dict[str, Any]:
     module = _agent_upload_permission_module(agent_name)
-    _require_permission(authorization, module, "view")
+    user = _require_permission(authorization, module, "view")
     batches = run_query(
         """
-        SELECT id, agent_name, file_name, uploaded_by, total_records, processed_records, failed_records,
+        SELECT id, agent_name, file_name, uploaded_by, division, total_records, processed_records, failed_records,
                status, file_details, summary, started_at, completed_at, created_at
         FROM agent_upload_batches
         WHERE id = %s AND agent_name = %s
@@ -1718,6 +1841,8 @@ def get_agent_upload_detail(
     )
     if not batches:
         raise HTTPException(status_code=404, detail="Upload batch not found")
+    if not agent_hub.can_access_division(user, batches[0].get("division")):
+        raise HTTPException(status_code=403, detail="Not authorized for this division")
     items = run_query(
         """
         SELECT id, batch_id, row_number, sku, item_name, input_payload, output_payload, recommendation,
@@ -1976,24 +2101,45 @@ def classify_subsidiary(body: SubsidiaryClassifyRequest, authorization: Optional
 
 @app.post("/api/strategy")
 def strategy(body: StrategyRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    _require_permission(authorization, "strategy_agent", "add")
+    user = _require_permission(authorization, "strategy_agent", "add")
     _validate_classification(body.classification)
+    division = _agent_division(user, body.division, body.classification)
     try:
         result = generate_strategy(body.classification)
         saved_record = _persist_strategy_result(body.classification, result)
-        return {**result, "saved_record": saved_record}
+        _log_agent(
+            user,
+            "strategy",
+            division,
+            "strategy.generate",
+            related_type="sku",
+            related_id=body.classification.get("sku"),
+            details={"strategy": result.get("strategy")},
+        )
+        return {**result, "division": division, "saved_record": saved_record}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/pricing-recommendation")
 def pricing_recommendation(body: StrategyRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    _require_permission(authorization, "pricing_agent", "add")
+    user = _require_permission(authorization, "pricing_agent", "add")
     _validate_classification(body.classification)
+    division = _agent_division(user, body.division, body.classification)
     try:
         result = generate_strategy(body.classification)
+        _log_agent(
+            user,
+            "pricing",
+            division,
+            "pricing.recommend",
+            related_type="sku",
+            related_id=body.classification.get("sku"),
+            details={"selected_strategy": (result.get("pricing_recommendation") or {}).get("selected_strategy")},
+        )
         return {
             "sku": body.classification.get("sku") or body.classification.get("item"),
+            "division": division,
             "classification": body.classification,
             "pricing_recommendation": result.get("pricing_recommendation") or {},
             "strategy": result,
@@ -2008,6 +2154,7 @@ def review_strategy_pricing(body: StrategyPricingReviewRequest, authorization: O
     _validate_classification(body.classification)
     if not isinstance(body.strategy, dict) or not body.strategy:
         raise HTTPException(status_code=400, detail="strategy payload is required")
+    division = _agent_division(reviewer, body.division, body.classification, body.strategy)
     try:
         reviewed_strategy = _apply_pricing_review(
             classification=body.classification,
@@ -2016,8 +2163,18 @@ def review_strategy_pricing(body: StrategyPricingReviewRequest, authorization: O
             reviewer=reviewer,
         )
         saved_record = _persist_strategy_result(body.classification, reviewed_strategy)
+        _log_agent(
+            reviewer,
+            "strategy",
+            division,
+            "strategy.pricing_reviewed",
+            status="Approved",
+            related_type="sku",
+            related_id=body.classification.get("sku"),
+        )
         return {
             "strategy": reviewed_strategy,
+            "division": division,
             "saved_record": saved_record,
         }
     except HTTPException:
@@ -2028,17 +2185,27 @@ def review_strategy_pricing(body: StrategyPricingReviewRequest, authorization: O
 
 @app.post("/api/execute")
 def execute(body: ExecuteRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    _require_permission(authorization, "execution_agent", "add")
+    user = _require_permission(authorization, "execution_agent", "add")
     _validate_classification(body.classification)
+    division = _agent_division(user, body.division, body.classification, body.strategy)
     try:
-        return generate_execution_plan(body.classification, body.strategy)
+        result = generate_execution_plan(body.classification, body.strategy)
+        _log_agent(
+            user,
+            "execution",
+            division,
+            "execution.plan",
+            related_type="sku",
+            related_id=body.classification.get("sku"),
+        )
+        return {**result, "division": division}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/responsibilities")
 def responsibilities(body: ResponsibilityRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    _require_permission(authorization, "ai_assistant", "view")
+    user = _require_permission(authorization, "ai_assistant", "view")
     if not body.sku.strip():
         raise HTTPException(status_code=400, detail="sku is required")
     try:
@@ -2049,14 +2216,16 @@ def responsibilities(body: ResponsibilityRequest, authorization: Optional[str] =
                 "suggestions": result.get("suggestions", []),
                 "sku": body.sku,
             }
-        return result
+        division = _agent_division(user, body.division, result, result.get("classification"))
+        _log_agent(user, "responsibilities", division, "responsibilities.bundle", related_type="sku", related_id=body.sku)
+        return {**result, "division": division}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/marketplace-recommendation")
 def marketplace_recommendation(body: ResponsibilityRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    _require_permission(authorization, "marketplace_agent", "view")
+    user = _require_permission(authorization, "marketplace_agent", "view")
     if not body.sku.strip():
         raise HTTPException(status_code=400, detail="sku is required")
     try:
@@ -2067,7 +2236,9 @@ def marketplace_recommendation(body: ResponsibilityRequest, authorization: Optio
                 "suggestions": result.get("suggestions", []),
                 "sku": body.sku,
             }
-        return result
+        division = _agent_division(user, body.division, result, result.get("classification"))
+        _log_agent(user, "marketplace", division, "marketplace.recommend", related_type="sku", related_id=body.sku)
+        return {**result, "division": division}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2077,7 +2248,7 @@ def list_users(authorization: Optional[str] = Header(default=None)) -> dict[str,
     _require_admin(authorization)
     rows = run_query(
         """
-        SELECT id, name, phone, email, designation, company_name, profile_preferences, role, is_active, created_at, updated_at
+        SELECT id, name, phone, email, designation, company_name, profile_preferences, divisions, role, is_active, created_at, updated_at
         FROM users
         ORDER BY created_at DESC
         """
@@ -2102,11 +2273,11 @@ def create_user(body: UserCreateRequest, authorization: Optional[str] = Header(d
 
     rows = run_query(
         """
-        INSERT INTO users (name, phone, email, designation, company_name, profile_preferences, role, password_hash, is_active, updated_at)
-        VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, NOW())
-        RETURNING id, name, phone, email, designation, company_name, profile_preferences, role, is_active, created_at, updated_at
+        INSERT INTO users (name, phone, email, designation, company_name, profile_preferences, divisions, role, password_hash, is_active, updated_at)
+        VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s, NOW())
+        RETURNING id, name, phone, email, designation, company_name, profile_preferences, divisions, role, is_active, created_at, updated_at
         """,
-        [body.name, body.phone, body.email, body.designation, body.company_name, json.dumps(body.profile_preferences or {}), body.role, _hash_password(body.password), body.is_active],
+        [body.name, body.phone, body.email, body.designation, body.company_name, json.dumps(body.profile_preferences or {}), json.dumps(_normalize_division_list(body.divisions)), body.role, _hash_password(body.password), body.is_active],
     )
     user = rows[0]
     _upsert_user_permissions(int(user["id"]), [p.model_dump() for p in body.permissions])
@@ -2138,7 +2309,7 @@ def update_user(user_id: int, body: UserUpdateRequest, authorization: Optional[s
             """
             UPDATE users
             SET name = %s, phone = %s, email = %s, designation = %s, role = %s,
-                company_name = %s, profile_preferences = %s::jsonb,
+                company_name = %s, profile_preferences = %s::jsonb, divisions = %s::jsonb,
                 is_active = %s, password_hash = %s, updated_at = NOW()
             WHERE id = %s
             """,
@@ -2150,6 +2321,7 @@ def update_user(user_id: int, body: UserUpdateRequest, authorization: Optional[s
                 body.role,
                 body.company_name,
                 json.dumps(body.profile_preferences or {}),
+                json.dumps(_normalize_division_list(body.divisions)),
                 body.is_active,
                 _hash_password(body.password),
                 user_id,
@@ -2161,7 +2333,7 @@ def update_user(user_id: int, body: UserUpdateRequest, authorization: Optional[s
             """
             UPDATE users
             SET name = %s, phone = %s, email = %s, designation = %s, role = %s,
-                company_name = %s, profile_preferences = %s::jsonb,
+                company_name = %s, profile_preferences = %s::jsonb, divisions = %s::jsonb,
                 is_active = %s, updated_at = NOW()
             WHERE id = %s
             """,
@@ -2173,6 +2345,7 @@ def update_user(user_id: int, body: UserUpdateRequest, authorization: Optional[s
                 body.role,
                 body.company_name,
                 json.dumps(body.profile_preferences or {}),
+                json.dumps(_normalize_division_list(body.divisions)),
                 body.is_active,
                 user_id,
             ],
@@ -2182,7 +2355,7 @@ def update_user(user_id: int, body: UserUpdateRequest, authorization: Optional[s
     _upsert_user_permissions(user_id, [p.model_dump() for p in body.permissions])
     rows = run_query(
         """
-        SELECT id, name, phone, email, designation, company_name, profile_preferences, role, is_active, created_at, updated_at
+        SELECT id, name, phone, email, designation, company_name, profile_preferences, divisions, role, is_active, created_at, updated_at
         FROM users
         WHERE id = %s
         LIMIT 1
@@ -2343,6 +2516,152 @@ def get_admin_activity_logs(
         [limit],
     )
     return {"logs": rows, "limit": limit}
+
+
+# ── Shared multi-division agent hub ───────────────────────────────────────────
+
+@app.get("/api/divisions")
+def list_divisions(authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    user = _get_user_from_auth_header(authorization)
+    divisions = agent_hub.divisions_for_user(user)
+    return {
+        "divisions": divisions,
+        "all_divisions_label": agent_hub.ALL_DIVISIONS,
+        "restricted": bool(agent_hub.user_divisions(user)),
+        "agents": agent_hub.agent_catalog(),
+    }
+
+
+@app.get("/api/agent-reports/filter-options")
+def get_agent_report_filter_options(authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    user = _require_permission(authorization, "reports", "view")
+    return agent_hub.filter_options(user)
+
+
+@app.get("/api/agent-reports")
+def list_agent_reports(
+    division: str = "",
+    agent: str = "",
+    user_id: str = "",
+    report_type: str = "",
+    status: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    search: str = "",
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    user = _require_permission(authorization, "reports", "view")
+    filters = {
+        "division": division,
+        "agent": agent,
+        "user_id": user_id,
+        "report_type": report_type,
+        "status": status,
+        "date_from": date_from,
+        "date_to": date_to,
+        "search": search,
+    }
+    try:
+        return agent_hub.list_agent_reports(user, filters, limit, offset)
+    except agent_hub.DivisionAccessError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@app.post("/api/agent-reports")
+def create_agent_report(
+    body: AgentReportRequest,
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    user = _get_user_from_auth_header(authorization)
+    agent_key = agent_hub.agent_key_of(body.agent)
+    module = agent_hub.agent_module(agent_key)
+    if not (_user_has_permission(user, module, "view") or _user_has_permission(user, "reports", "add")):
+        raise HTTPException(status_code=403, detail=f"Missing permission: {module}.view")
+
+    division = _agent_division(user, body.division, body.metadata, body.payload)
+    report = agent_hub.save_agent_report(
+        user=user,
+        agent_key=agent_key,
+        division=division,
+        report_name=body.report_name,
+        report_type=body.report_type,
+        file_format=body.file_format,
+        file_size_bytes=body.file_size_bytes,
+        file_location=body.file_location,
+        status=body.status,
+        payload=body.payload,
+        metadata=body.metadata,
+    )
+    _log_agent(
+        user,
+        agent_key,
+        division,
+        "report.generated",
+        status=body.status or "Completed",
+        related_type="report",
+        related_id=report.get("id"),
+        report_id=int(report.get("id")) if report.get("id") else None,
+        details={"report_name": body.report_name, "report_type": body.report_type},
+    )
+    return {"report": report}
+
+
+@app.get("/api/agent-reports/{report_id}")
+def get_agent_report_detail(
+    report_id: int,
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    user = _require_permission(authorization, "reports", "view")
+    try:
+        report = agent_hub.get_agent_report(user, report_id)
+    except agent_hub.DivisionAccessError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if not report:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return {"report": report}
+
+
+@app.delete("/api/agent-reports/{report_id}")
+def remove_agent_report(
+    report_id: int,
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    user = _require_permission(authorization, "reports", "delete")
+    try:
+        deleted = agent_hub.delete_agent_report(user, report_id)
+    except agent_hub.DivisionAccessError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return {"success": True}
+
+
+@app.get("/api/agent-activity")
+def list_agent_activity(
+    division: str = "",
+    agent: str = "",
+    user_id: str = "",
+    status: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    search: str = "",
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    user = _require_permission(authorization, "reports", "view")
+    filters = {
+        "division": division,
+        "agent": agent,
+        "user_id": user_id,
+        "status": status,
+        "date_from": date_from,
+        "date_to": date_to,
+        "search": search,
+    }
+    return agent_hub.list_agent_activity(user, filters, limit, offset)
 
 
 # ── Notifications endpoint ────────────────────────────────────────────────────

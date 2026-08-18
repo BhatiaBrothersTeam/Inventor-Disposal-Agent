@@ -373,7 +373,7 @@ const ClassificationPage = () => {
       { header: 'Age Bucket', key: 'age_bucket' },
       { header: 'Priority Score', key: 'priority_score' },
       { header: 'Stock Value', key: 'stock_value' },
-    ]);
+    ], { agent: 'Classification Agent', agentKey: 'classification', reportType: 'Classification Export' });
   };
 
   const onExportPdf = () => {
@@ -399,6 +399,7 @@ const ClassificationPage = () => {
         { header: 'Priority Score', key: 'priority_score' },
         { header: 'Stock Value', key: 'stock_value' },
       ],
+      { agent: 'Classification Agent', agentKey: 'classification', reportType: 'Classification Export' },
     );
   };
 

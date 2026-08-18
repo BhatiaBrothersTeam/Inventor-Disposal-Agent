@@ -164,6 +164,30 @@
   gap: 16px;
 }
 
+.division-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.division-picker span {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.division-picker select {
+  max-width: 180px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-color, #e2e8f0);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--text-main);
+  font-size: 0.82rem;
+}
+
 .icon-btn {
   background: none;
   border: none;
@@ -297,6 +321,14 @@
 
   .topbar-actions {
     gap: 8px;
+  }
+
+  .division-picker span {
+    display: none;
+  }
+
+  .division-picker select {
+    max-width: 130px;
   }
 
   .profile-info {

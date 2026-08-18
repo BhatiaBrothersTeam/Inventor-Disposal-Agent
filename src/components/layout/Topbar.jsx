@@ -2,10 +2,12 @@ import React from 'react';
 import { Bell, Home, Search, Settings, LogOut, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
+import { useDivision } from '../../context/DivisionContext';
 
 const Topbar = ({ isSidebarOpen, onToggleSidebar }) => {
   const navigate = useNavigate();
   const { user, logout, hasFeature } = useAuth();
+  const { divisions, division, restricted, selectDivision } = useDivision();
 
   const fullName = user?.full_name || user?.name || 'User';
   const designation = user?.designation || 'Authorized User';
@@ -30,6 +32,13 @@ const Topbar = ({ isSidebarOpen, onToggleSidebar }) => {
         </button>
       </div>
       <div className="topbar-right">
+        <label className="division-picker" title="Division / Business applied to all AI agents">
+          <span>Division</span>
+          <select value={division} onChange={(event) => selectDivision(event.target.value)}>
+            {!restricted && <option value="">All Divisions</option>}
+            {divisions.map((item) => <option key={item} value={item}>{item}</option>)}
+          </select>
+        </label>
         <div className="topbar-actions">
           <Link to="/home" className="icon-btn" title="Home" aria-label="Home">
             <Home size={20} />

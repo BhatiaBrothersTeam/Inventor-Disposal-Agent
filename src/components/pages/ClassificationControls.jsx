@@ -17,7 +17,7 @@ const normalizeRows = (data) => {
   return [];
 };
 
-const ClassificationControls = ({ agentName = 'Classification', processingLabel = 'Classifying' }) => {
+const ClassificationControls = ({ agentName = 'Classification', processingLabel = 'Classifying', onResults }) => {
   const [mode, setMode] = useState(MODE.SKU);
   const [sku, setSku] = useState('');
   const [brand, setBrand] = useState('');
@@ -69,7 +69,9 @@ const ClassificationControls = ({ agentName = 'Classification', processingLabel 
       setError(data.error);
     } else {
       setResult(data);
-      setRows(normalizeRows(data));
+      const classifiedRows = normalizeRows(data);
+      setRows(classifiedRows);
+      onResults?.({ mode, value, rows: classifiedRows, result: data });
     }
     setLoading(false);
   };

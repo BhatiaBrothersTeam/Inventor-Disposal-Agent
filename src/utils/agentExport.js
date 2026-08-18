@@ -15,7 +15,44 @@ const csvEscape = (value) => {
   return /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 };
 
-export const downloadCsvFromRows = (fileName, rows, columns) => {
+const saveToRegistry = (name, format, meta = {}, payload = null, fileSizeBytes = 0) => {
+  if (meta.skipRegistry) return;
+  registerGeneratedReport({
+    name,
+    source: meta.source || meta.agent || 'AI Agent',
+    agent: meta.agent || meta.source || 'AI Agent',
+    agentKey: meta.agentKey || '',
+    division: meta.division || '',
+    reportType: meta.reportType || 'Agent Output',
+    status: meta.status || 'Completed',
+    format,
+    size: fileSizeBytes ? `${Math.max(1, Math.round(fileSizeBytes / 1024))} KB` : 'Generated locally',
+    fileSizeBytes,
+    fileLocation: meta.fileLocation || `client-download/${name}`,
+    payload,
+  });
+};
+
+/** Saves a generated agent result to System Reports without triggering a file download. */
+export const registerAgentReport = ({ name, title, rows, columns, agent, agentKey, division, source, reportType, status, format = 'XLSX' }) => {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  const payload = { title: title || name, rows, columns };
+  return registerGeneratedReport({
+    name,
+    source: source || agent || 'AI Agent',
+    agent: agent || source || 'AI Agent',
+    agentKey: agentKey || '',
+    division: division || '',
+    reportType: reportType || 'Agent Output',
+    status: status || 'Completed',
+    format,
+    fileSizeBytes: new Blob([JSON.stringify(payload)]).size,
+    fileLocation: `system-reports/${name}`,
+    payload,
+  });
+};
+
+export const downloadCsvFromRows = (fileName, rows, columns, meta = {}) => {
   const safeRows = Array.isArray(rows) ? rows : [];
   const lines = [
     columns.map((column) => csvEscape(column.header)).join(','),
@@ -30,10 +67,10 @@ export const downloadCsvFromRows = (fileName, rows, columns) => {
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
-  registerGeneratedReport({ name: link.download, source: 'AI Agent', format: 'CSV' });
+  saveToRegistry(link.download, 'CSV', meta, { title: meta.title || link.download, rows: safeRows, columns }, blob.size);
 };
 
-export const downloadExcelFromRows = (fileName, rows, columns) => {
+export const downloadExcelFromRows = (fileName, rows, columns, meta = {}) => {
   const safeRows = Array.isArray(rows) ? rows : [];
   const normalized = safeRows.map((row) => {
     const next = {};
@@ -46,11 +83,13 @@ export const downloadExcelFromRows = (fileName, rows, columns) => {
   const worksheet = XLSX.utils.json_to_sheet(normalized);
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, 'Report');
-  XLSX.writeFile(workbook, fileName.endsWith('.xlsx') ? fileName : `${fileName}.xlsx`);
-  registerGeneratedReport({ name: fileName.endsWith('.xlsx') ? fileName : `${fileName}.xlsx`, source: 'AI Agent', format: 'XLSX' });
+  const excelName = fileName.endsWith('.xlsx') ? fileName : `${fileName}.xlsx`;
+  const buffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
+  XLSX.writeFile(workbook, excelName);
+  saveToRegistry(excelName, 'XLSX', meta, { title: meta.title || excelName, rows: safeRows, columns }, buffer?.byteLength || 0);
 };
 
-export const downloadPdfFromRows = (fileName, title, rows, columns) => {
+export const downloadPdfFromRows = (fileName, title, rows, columns, meta = {}) => {
   const safeRows = Array.isArray(rows) ? rows : [];
   const doc = new jsPDF({
     orientation: columns.length > 7 ? 'landscape' : 'portrait',
@@ -73,6 +112,13 @@ export const downloadPdfFromRows = (fileName, title, rows, columns) => {
     styles: { fontSize: 8, cellPadding: 4 },
   });
 
-  doc.save(fileName.endsWith('.pdf') ? fileName : `${fileName}.pdf`);
-  registerGeneratedReport({ name: fileName.endsWith('.pdf') ? fileName : `${fileName}.pdf`, source: 'AI Agent', format: 'PDF' });
+  const pdfName = fileName.endsWith('.pdf') ? fileName : `${fileName}.pdf`;
+  doc.save(pdfName);
+  let pdfSize = 0;
+  try {
+    pdfSize = doc.output('blob')?.size || 0;
+  } catch {
+    pdfSize = 0;
+  }
+  saveToRegistry(pdfName, 'PDF', meta, { title: title || meta.title || pdfName, rows: safeRows, columns }, pdfSize);
 };
