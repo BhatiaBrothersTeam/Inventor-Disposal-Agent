@@ -217,9 +217,9 @@ def generate_execution_plan(
     """Ad-hoc execution plan for a single SKU (backward-compatible)."""
     customers = run_query(
         """
-        SELECT name, outlet_classification, email, phone, primary_contact
+        SELECT customer_name, outlet_classification, email, phone, primary_contact
         FROM customer_data
-        ORDER BY name ASC
+        ORDER BY customer_name ASC
         LIMIT 5
         """
     ) or []
@@ -267,6 +267,53 @@ def generate_execution_plan(
     return result
 
 
+def save_learning_event(
+    classification: dict[str, Any],
+    strategy: dict[str, Any],
+    execution: dict[str, Any],
+) -> None:
+    """Persist this call's learning_db_event output to the learning_performance table.
+
+    The system prompt above already tells the model to "Log every event ... to
+    Continuous Learning DB" and generate a learning_db_event object on every response,
+    but nothing previously wrote that object anywhere. Non-critical — never raises.
+    """
+    try:
+        event = execution.get("learning_db_event") or {}
+        sku = str(classification.get("sku") or classification.get("inventory_number") or "")
+        strategy_name = str(strategy.get("strategy") or strategy.get("new_assigned_strategy") or "")
+        marketplace = event.get("marketplace")
+        if not marketplace:
+            platforms = (execution.get("marketplace_engine") or {}).get("selected_platforms") or []
+            marketplace = platforms[0] if platforms else None
+        discount_applied = None
+        discount_range = strategy.get("discount_range") or {}
+        if discount_range:
+            try:
+                discount_applied = (
+                    float(discount_range.get("min_percent") or 0) + float(discount_range.get("max_percent") or 0)
+                ) / 2
+            except (TypeError, ValueError):
+                discount_applied = None
+        run_query(
+            """
+            INSERT INTO learning_performance (sku, strategy, marketplace, discount_applied, result, notes)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            [
+                sku,
+                strategy_name,
+                marketplace,
+                discount_applied,
+                str(event.get("event_type") or "listed"),
+                str(execution.get("timeline") or ""),
+            ],
+            fetch=False,
+        )
+    except Exception:
+        pass  # Non-critical — never fail the request over logging
+
+
 def run_execution_batch(master_list_skus: list[dict[str, Any]]) -> dict[str, Any]:
     """
     Full batch execution for all SKUs that have a strategy but are not yet Live.
@@ -294,9 +341,9 @@ def run_execution_batch(master_list_skus: list[dict[str, Any]]) -> dict[str, Any
 
     customers = run_query(
         """
-        SELECT name, outlet_classification, email, phone, primary_contact
+        SELECT customer_name, outlet_classification, email, phone, primary_contact
         FROM customer_data
-        ORDER BY name ASC
+        ORDER BY customer_name ASC
         LIMIT 10
         """
     ) or []

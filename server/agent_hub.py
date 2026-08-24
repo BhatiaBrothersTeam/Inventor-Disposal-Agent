@@ -41,53 +41,8 @@ _DIVISION_KEYS = (
     "business_division_no_hierarchy",
 )
 
-CREATE_TABLES_SQL = """
-CREATE TABLE IF NOT EXISTS agent_reports (
-    id              SERIAL PRIMARY KEY,
-    report_name     VARCHAR(255) NOT NULL,
-    agent_key       VARCHAR(80)  NOT NULL,
-    agent_name      VARCHAR(160) NOT NULL,
-    division        VARCHAR(160) NOT NULL DEFAULT 'All Divisions',
-    user_id         INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    user_name       VARCHAR(160) NOT NULL DEFAULT '',
-    report_type     VARCHAR(120) NOT NULL DEFAULT 'Agent Output',
-    file_format     VARCHAR(20)  NOT NULL DEFAULT 'XLSX',
-    file_size_bytes BIGINT       NOT NULL DEFAULT 0,
-    file_location   TEXT         NOT NULL DEFAULT '',
-    status          VARCHAR(40)  NOT NULL DEFAULT 'Completed',
-    row_count       INTEGER      NOT NULL DEFAULT 0,
-    payload         JSONB,
-    metadata        JSONB,
-    generated_at    TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS agent_activity_log (
-    id            SERIAL PRIMARY KEY,
-    agent_key     VARCHAR(80)  NOT NULL,
-    agent_name    VARCHAR(160) NOT NULL,
-    division      VARCHAR(160) NOT NULL DEFAULT 'All Divisions',
-    user_id       INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    user_name     VARCHAR(160) NOT NULL DEFAULT '',
-    action        VARCHAR(200) NOT NULL,
-    status        VARCHAR(40)  NOT NULL DEFAULT 'Completed',
-    related_type  VARCHAR(80),
-    related_id    VARCHAR(200),
-    report_id     INTEGER REFERENCES agent_reports(id) ON DELETE SET NULL,
-    details       JSONB,
-    created_at    TIMESTAMP DEFAULT NOW()
-);
-
-ALTER TABLE users ADD COLUMN IF NOT EXISTS divisions JSONB NOT NULL DEFAULT '[]'::jsonb;
-ALTER TABLE agent_upload_batches ADD COLUMN IF NOT EXISTS division VARCHAR(160) NOT NULL DEFAULT 'All Divisions';
-ALTER TABLE agent_memory ADD COLUMN IF NOT EXISTS division VARCHAR(160) NOT NULL DEFAULT 'All Divisions';
-
-CREATE INDEX IF NOT EXISTS idx_agent_reports_generated_at ON agent_reports(generated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_agent_reports_division ON agent_reports(division);
-CREATE INDEX IF NOT EXISTS idx_agent_reports_agent_key ON agent_reports(agent_key);
-CREATE INDEX IF NOT EXISTS idx_agent_activity_created_at ON agent_activity_log(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_agent_activity_division ON agent_activity_log(division);
-CREATE INDEX IF NOT EXISTS idx_agent_activity_agent_key ON agent_activity_log(agent_key);
-"""
+# Table DDL for agent_reports/agent_activity_log now lives in
+# server/migrations/0001_app_tables.sql (applied by db.run_migrations()).
 
 
 class DivisionAccessError(PermissionError):
@@ -156,6 +111,22 @@ def assert_division_access(user: dict[str, Any], division: str) -> str:
     return value
 
 
+def division_row_filter(user: dict[str, Any], column: str) -> tuple[str, list[Any]]:
+    """SQL WHERE-fragment (no leading WHERE/AND) + params restricting `column` to the
+    user's authorized divisions, for tables that store the raw division/subsidiary value
+    directly (inventory_data.subsidiary, sales_data.division, ...) rather than the
+    'All Divisions' sentinel used by the agent_reports/agent_activity_log tables.
+
+    Returns ("", []) when the user is unrestricted (admin, or no divisions assigned) —
+    callers should only append the fragment when it's non-empty.
+    """
+    allowed = user_divisions(user)
+    if not allowed:
+        return "", []
+    # Case-insensitive to match can_access_division()'s comparison semantics.
+    return f"LOWER({column}) = ANY(%s)", [[item.lower() for item in allowed]]
+
+
 def division_from_payload(*payloads: Any) -> str:
     """Pull a division tag out of transaction/classification style payloads."""
     for payload in payloads:
@@ -175,14 +146,23 @@ def division_from_payload(*payloads: Any) -> str:
 
 
 def resolve_division(user: dict[str, Any], requested: Any = None, *payloads: Any) -> str:
-    """Division precedence: explicit request → related data → user default → all."""
+    """Division precedence: explicit request → related data → user default → all.
+
+    Both the explicit-request and related-data branches call assert_division_access(),
+    which raises DivisionAccessError if the user isn't authorized. Previously the
+    related-data branch silently fell through to the "all divisions" default instead of
+    denying access, which meant a division-restricted user could classify/strategize/
+    execute against a SKU belonging to a division they aren't authorized for — the
+    request would still return the full result, just mis-tagged for logging. Denying
+    here closes that gap for every endpoint that resolves its division this way.
+    """
     explicit = normalize_division(requested)
     if explicit:
         return assert_division_access(user, explicit)
 
     from_data = division_from_payload(*payloads)
-    if from_data and can_access_division(user, from_data):
-        return from_data
+    if from_data:
+        return assert_division_access(user, from_data)
 
     allowed = user_divisions(user)
     if len(allowed) == 1:

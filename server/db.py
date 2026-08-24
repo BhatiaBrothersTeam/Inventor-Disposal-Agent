@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+from pathlib import Path
 from typing import Any, Optional
 
 from litellm import completion
@@ -93,6 +94,43 @@ def run_query(sql: str, params: Optional[list[Any]] = None, fetch: bool = True) 
     finally:
         if conn is not None and _db_pool is not None:
             _db_pool.putconn(conn, close=close_connection)
+
+
+_MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+
+
+def run_migrations() -> list[str]:
+    """Apply every not-yet-applied .sql file in server/migrations, in filename order.
+
+    Idempotent: each file's own SQL is written to be safe to re-run, and a
+    schema_migrations table additionally ensures each file only runs once.
+    Returns the list of filenames that were newly applied (empty on a no-op run).
+    """
+    run_query(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            filename    TEXT PRIMARY KEY,
+            applied_at  TIMESTAMP DEFAULT NOW()
+        )
+        """,
+        fetch=False,
+    )
+    applied = {row["filename"] for row in run_query("SELECT filename FROM schema_migrations")}
+
+    newly_applied: list[str] = []
+    for path in sorted(_MIGRATIONS_DIR.glob("*.sql")):
+        if path.name in applied:
+            continue
+        sql = path.read_text(encoding="utf-8")
+        run_query(sql, fetch=False)
+        run_query(
+            "INSERT INTO schema_migrations (filename) VALUES (%s)",
+            [path.name],
+            fetch=False,
+        )
+        newly_applied.append(path.name)
+        logger.info("Applied migration: %s", path.name)
+    return newly_applied
 
 
 def _normalize_llm_model(model: str) -> str:

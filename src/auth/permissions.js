@@ -63,17 +63,6 @@ export function getRolePermissions(role) {
 export function hasFeatureAccess(user, feature) {
   if (!user || !feature) return false;
   if ((user.role || '').toLowerCase() === 'admin') return true;
-  if (feature === 'leads.view') return true;
   const permissions = user.permissions || [];
-  if (permissions.includes(feature)) return true;
-
-  if (feature.startsWith('leads.')) {
-    return permissions.includes(feature.replace('leads.', 'purchases.'));
-  }
-
-  if (feature.startsWith('purchases.')) {
-    return permissions.includes(feature.replace('purchases.', 'leads.'));
-  }
-
   return permissions.includes(feature);
 }

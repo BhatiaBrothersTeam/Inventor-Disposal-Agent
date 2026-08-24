@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Edit, Eye, PlusCircle, Save, UserCog } from 'lucide-react';
-import { createUser, fetchDivisions, fetchUserPassword, fetchUsers, updateUser } from '../../services/api';
+import { Edit, KeyRound, PlusCircle, Save, UserCog } from 'lucide-react';
+import { createUser, fetchDivisions, fetchUsers, updateUser } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import './Inventory.css';
 
@@ -76,13 +76,15 @@ const UserManagementPage = () => {
   const [saving, setSaving] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
   const [form, setForm] = useState(emptyForm);
-  const [passwordViewLoadingId, setPasswordViewLoadingId] = useState(null);
-  const [passwordPreview, setPasswordPreview] = useState(null);
+  const [resetPasswordUser, setResetPasswordUser] = useState(null);
+  const [resetPasswordValue, setResetPasswordValue] = useState('');
+  const [resetPasswordConfirm, setResetPasswordConfirm] = useState('');
+  const [resetPasswordError, setResetPasswordError] = useState('');
+  const [resetPasswordSaving, setResetPasswordSaving] = useState(false);
   const [divisionOptions, setDivisionOptions] = useState([]);
 
   const canAddUsers = hasFeature('user_management.add');
   const canEditUsers = hasFeature('user_management.edit');
-  const canViewPasswords = hasFeature('user_management.view');
 
   useEffect(() => {
     fetchDivisions()
@@ -140,10 +142,7 @@ const UserManagementPage = () => {
       confirmPassword: '',
       is_active: Boolean(user.is_active),
       permissions: MODULES.map((module) => {
-        const existing =
-          permissionByModule.get(module.key) ||
-          (module.key === 'leads' ? permissionByModule.get('purchases') : null) ||
-          {};
+        const existing = permissionByModule.get(module.key) || {};
         return {
           module_name: module.key,
           can_view: Boolean(existing.can_view),
@@ -236,20 +235,47 @@ const UserManagementPage = () => {
     }
   };
 
-  const handleViewPassword = async (user) => {
-    setPasswordViewLoadingId(user.id);
+  const openResetPassword = (user) => {
+    setResetPasswordUser(user);
+    setResetPasswordValue('');
+    setResetPasswordConfirm('');
+    setResetPasswordError('');
+  };
+
+  const handleResetPassword = async (event) => {
+    event.preventDefault();
+    if (resetPasswordValue.length < 8) {
+      setResetPasswordError('Password must be at least 8 characters.');
+      return;
+    }
+    if (resetPasswordValue !== resetPasswordConfirm) {
+      setResetPasswordError('Passwords do not match.');
+      return;
+    }
+    const user = resetPasswordUser;
+    setResetPasswordSaving(true);
+    setResetPasswordError('');
     try {
-      const result = await fetchUserPassword(user.id);
-      setPasswordPreview({
-        userId: result.user_id,
-        email: result.email,
-        password: result.password,
-        passwordType: result.password_type,
+      await updateUser(user.id, {
+        name: user.name || '',
+        phone: user.phone || '',
+        email: user.email || '',
+        designation: user.designation || '',
+        company_name: user.company_name || '',
+        divisions: Array.isArray(user.divisions) ? user.divisions : [],
+        profile_preferences:
+          user.profile_preferences && typeof user.profile_preferences === 'object' ? user.profile_preferences : {},
+        role: user.role || 'operator',
+        is_active: Boolean(user.is_active),
+        permissions: user.permission_rows || [],
+        password: resetPasswordValue,
       });
+      setResetPasswordUser(null);
+      await loadUsers();
     } catch (e) {
-      setError(e.message || 'Unable to load password');
+      setResetPasswordError(e.message || 'Unable to reset password');
     } finally {
-      setPasswordViewLoadingId(null);
+      setResetPasswordSaving(false);
     }
   };
 
@@ -315,17 +341,16 @@ const UserManagementPage = () => {
                             <Edit size={16} />
                           </button>
                         )}
-                        {canViewPasswords && (
+                        {canEditUsers && (
                           <button
                             className="action-btn"
-                            onClick={() => handleViewPassword(user)}
-                            title="View password"
-                            disabled={passwordViewLoadingId === user.id}
+                            onClick={() => openResetPassword(user)}
+                            title="Reset password"
                           >
-                            <Eye size={16} />
+                            <KeyRound size={16} />
                           </button>
                         )}
-                        {!canEditUsers && !canViewPasswords && <span style={{ color: 'var(--text-muted)' }}>—</span>}
+                        {!canEditUsers && <span style={{ color: 'var(--text-muted)' }}>—</span>}
                       </div>
                     </td>
                   </tr>
@@ -336,40 +361,45 @@ const UserManagementPage = () => {
         </div>
       </div>
 
-      {passwordPreview && (
+      {resetPasswordUser && (
         <div className="inventory-card" style={{ marginTop: 16 }}>
-          <h2 style={{ marginTop: 0, fontSize: '1.1rem' }}>Password Details</h2>
-          <p style={{ marginBottom: 8 }}>
-            User: <strong>{passwordPreview.email}</strong>
+          <h2 style={{ marginTop: 0, fontSize: '1.1rem' }}>Reset Password</h2>
+          <p style={{ marginBottom: 12 }}>
+            Set a new password for <strong>{resetPasswordUser.email}</strong>. They'll need to sign in with it next time.
           </p>
-          <p style={{ marginBottom: 8, color: '#991b1b' }}>
-            Stored credential type: {passwordPreview.passwordType}
-          </p>
-          <div
-            style={{
-              background: '#0f172a',
-              color: '#e2e8f0',
-              padding: 10,
-              borderRadius: 8,
-              wordBreak: 'break-all',
-              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, Liberation Mono, monospace',
-              fontSize: 13,
-            }}
-          >
-            {passwordPreview.password || 'Not available'}
-          </div>
-          <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
-            <button
-              type="button"
-              className="secondary-btn"
-              onClick={() => navigator.clipboard?.writeText(passwordPreview.password || '')}
-            >
-              Copy Value
-            </button>
-            <button type="button" className="secondary-btn" onClick={() => setPasswordPreview(null)}>
-              Close
-            </button>
-          </div>
+          <form onSubmit={handleResetPassword}>
+            <div className="add-form-grid">
+              <div className="add-form-group">
+                <label className="add-form-label">New Password *</label>
+                <input
+                  type="password"
+                  className="add-form-input"
+                  value={resetPasswordValue}
+                  onChange={(e) => setResetPasswordValue(e.target.value)}
+                  autoFocus
+                />
+              </div>
+              <div className="add-form-group">
+                <label className="add-form-label">Confirm New Password *</label>
+                <input
+                  type="password"
+                  className="add-form-input"
+                  value={resetPasswordConfirm}
+                  onChange={(e) => setResetPasswordConfirm(e.target.value)}
+                />
+              </div>
+            </div>
+            {resetPasswordError && <p style={{ color: '#dc2626', marginBottom: 12 }}>{resetPasswordError}</p>}
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="submit" className="primary-btn" disabled={resetPasswordSaving}>
+                <Save size={16} />
+                {resetPasswordSaving ? 'Saving...' : 'Save New Password'}
+              </button>
+              <button type="button" className="secondary-btn" onClick={() => setResetPasswordUser(null)}>
+                Cancel
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

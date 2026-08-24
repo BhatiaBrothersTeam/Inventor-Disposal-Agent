@@ -58,15 +58,47 @@ const withAuthHeaders = (token) => ({
   ...(token ? { Authorization: `Bearer ${token}` } : {}),
 });
 
-export const fetchUserPassword = async (userId) => {
-  const res = await fetch(`${API_URL}/users/${userId}/password`, {
-    headers: withAuthHeaders(getStoredToken()),
-  });
-  if (!res.ok) {
-    const body = await res.json().catch(() => null);
-    throw new Error(parseApiError(body, 'Failed to load user password'));
+export const AUTH_EXPIRED_EVENT = 'inventory:auth-expired';
+
+const clearStoredAuth = () => {
+  try {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem('inventory.auth.user');
+  } catch {
+    /* storage unavailable */
   }
-  return res.json();
+};
+
+/**
+ * Shared fetch wrapper: attaches auth headers, parses JSON responses, and always
+ * throws a real Error on a non-ok response instead of returning a fabricated
+ * success value. On a 401, it also clears the stored session and notifies
+ * AuthContext so the app redirects to /login instead of silently failing.
+ */
+export const apiFetch = async (path, { method = 'GET', body, headers } = {}) => {
+  let response;
+  try {
+    response = await fetch(`${API_URL}${path}`, {
+      method,
+      headers: { ...withAuthHeaders(getStoredToken()), ...(headers || {}) },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new Error('Unable to reach the server. Check your connection and try again.');
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  const payload = contentType.includes('application/json') ? await response.json().catch(() => null) : null;
+
+  if (!response.ok) {
+    if (response.status === 401) {
+      clearStoredAuth();
+      window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+    }
+    throw new Error(parseApiError(payload, `Request failed with status ${response.status}`));
+  }
+
+  return payload;
 };
 
 export const loginUser = async (email, password) => {
@@ -118,67 +150,17 @@ export const updateMyProfile = async (payload) => {
 };
 
 export const fetchInventory = async (page = 1, limit = 50, search = '', subsidiary = '') => {
-  try {
-    const response = await fetch(`${API_URL}/inventory?page=${page}&limit=${limit}&search=${encodeURIComponent(search)}&subsidiary=${encodeURIComponent(subsidiary)}`, {
-      headers: withAuthHeaders(getStoredToken()),
-    });
-    if (!response.ok) throw new Error('Network response was not ok');
-    return await response.json();
-  } catch (error) {
-    console.error('Error fetching inventory:', error);
-    // Return mock data wrapper if API is not running yet
-    return {
-      data: [
-        {
-          id: 1,
-          location: 'Warehouse Alpha',
-          agency_brand: 'TechCorp',
-          item: 'MBP-L9',
-          display_name: 'MacBook Pro 16" M3 Max',
-          primary_units_type: 'Boxes',
-          primary_stock_unit: 'Each',
-          status: 'Active',
-          sum_on_hand: 450,
-          avg_cost: 2150.00,
-          total_cost: 967500.00,
-          subsidiary: 'US East',
-          product_category: 'Electronics',
-          product_segment: 'Laptops',
-          inventory_number: 'INV-100201',
-        }
-      ],
-      total: 1,
-      page: 1,
-      totalPages: 1
-    };
-  }
+  return apiFetch(
+    `/inventory?page=${page}&limit=${limit}&search=${encodeURIComponent(search)}&subsidiary=${encodeURIComponent(subsidiary)}`,
+  );
 };
 
 export const deleteInventoryItem = async (id) => {
-  try {
-    await fetch(`${API_URL}/inventory/${id}`, {
-      method: 'DELETE',
-      headers: withAuthHeaders(getStoredToken()),
-    });
-  } catch (error) {
-    console.error('Error deleting item', error);
-  }
+  return apiFetch(`/inventory/${id}`, { method: 'DELETE' });
 };
 
 export const addInventoryItem = async (itemData) => {
-  try {
-    const response = await fetch(`${API_URL}/inventory`, {
-      method: 'POST',
-      headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify(itemData)
-    });
-    if (!response.ok) throw new Error('Failed to add item');
-    return await response.json();
-  } catch (error) {
-    console.error('Error adding inventory item:', error);
-    // Return the mock item with a random id if backend fails
-    return { ...itemData, id: Date.now() };
-  }
+  return apiFetch('/inventory', { method: 'POST', body: itemData });
 };
 
 export const fetchSubsidiaries = async () => {
@@ -290,18 +272,11 @@ export const fetchCustomers = async () => {
 };
 
 export const addSupplier = async (data) => {
-  try {
-    const response = await fetch(`${API_URL}/suppliers`, {
-      method: 'POST',
-      headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify(data),
-    });
-    if (!response.ok) throw new Error('Failed to add supplier');
-    return await response.json();
-  } catch (error) {
-    console.error('Error adding supplier:', error);
-    return { ...data, id: Date.now() };
-  }
+  return apiFetch('/suppliers', { method: 'POST', body: data });
+};
+
+export const addLead = async (data) => {
+  return apiFetch('/leads', { method: 'POST', body: data });
 };
 
 export const fetchLeads = async (page = 1, limit = 100, search = '', filters = {}) => {
@@ -493,18 +468,7 @@ export const fetchSalesTopItems = async (filters = {}) => {
 };
 
 export const addCustomer = async (data) => {
-  try {
-    const response = await fetch(`${API_URL}/customers`, {
-      method: 'POST',
-      headers: withAuthHeaders(getStoredToken()),
-      body: JSON.stringify(data),
-    });
-    if (!response.ok) throw new Error('Failed to add customer');
-    return await response.json();
-  } catch (error) {
-    console.error('Error adding customer:', error);
-    return { ...data, id: Date.now() };
-  }
+  return apiFetch('/customers', { method: 'POST', body: data });
 };
 
 // ─── Disposal AI Agent API ──────────────────────────────────────────────────
