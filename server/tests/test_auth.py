@@ -45,10 +45,48 @@ def test_legacy_plaintext_password_is_upgraded_to_bcrypt_on_login(client, db_mod
 
 
 def test_password_reveal_endpoint_no_longer_exists(client, db_module):
+    # GET /api/users/{id}/password (the old plaintext-reveal endpoint) is gone. The same
+    # path now only serves PUT (password reset, tested separately), so a GET here is
+    # correctly rejected as 405 Method Not Allowed rather than a 404 - either way, no
+    # response body ever contains a password.
     user_id = create_user(db_module, email="admin@example.com", role="admin", password="Correct123")
     token = login(client, "admin@example.com", "Correct123")
     response = client.get(f"/api/users/{user_id}/password", headers=auth_headers(token))
-    assert response.status_code == 404
+    assert response.status_code == 405
+    assert "password" not in (response.json() or {})
+
+
+def test_password_reset_endpoint_changes_password_only(client, db_module):
+    user_id = create_user(db_module, email="carol@example.com", role="admin", password="Correct123")
+    token = login(client, "carol@example.com", "Correct123")
+
+    response = client.put(
+        f"/api/users/{user_id}/password",
+        json={"password": "BrandNewPass1"},
+        headers=auth_headers(token),
+    )
+    assert response.status_code == 200
+    assert "password" not in response.json()
+
+    # New password works; old one no longer does.
+    login(client, "carol@example.com", "BrandNewPass1")
+    stale = client.post("/api/login", json={"email": "carol@example.com", "password": "Correct123"})
+    assert stale.status_code == 401
+
+
+def test_password_reset_ignores_incomplete_profile_fields(client, db_module):
+    # Regression test: resetting a password must not run the full profile validators
+    # (phone/designation/etc.) that a legacy row with incomplete data would fail.
+    user_id = create_user(db_module, email="dave@example.com", role="admin", password="Correct123")
+    db_module.run_query("UPDATE users SET phone = NULL, designation = '' WHERE id = %s", [user_id], fetch=False)
+    token = login(client, "dave@example.com", "Correct123")
+
+    response = client.put(
+        f"/api/users/{user_id}/password",
+        json={"password": "BrandNewPass1"},
+        headers=auth_headers(token),
+    )
+    assert response.status_code == 200
 
 
 def test_me_requires_authorization(client):

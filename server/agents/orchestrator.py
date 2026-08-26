@@ -569,7 +569,9 @@ def run_orchestrator(messages: list[dict[str, Any]], requesting_user: dict[str, 
 
         access_denied = False
         if requesting_user is not None and "error" not in classification:
-            item_division = classification.get("division") or classification.get("subsidiary") or ""
+            # Prefer "subsidiary" (real division name) over "division" (may be an LLM-assigned
+            # short code like "S01" in a different taxonomy than the user's authorized divisions).
+            item_division = classification.get("subsidiary") or classification.get("division") or ""
             if not agent_hub.can_access_division(requesting_user, item_division):
                 access_denied = True
 

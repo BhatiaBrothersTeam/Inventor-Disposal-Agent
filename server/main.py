@@ -215,6 +215,28 @@ def _require_scoped(
     return user, where, params
 
 
+def _assert_division_access(user: dict[str, Any], division: str, detail: Optional[str] = None) -> None:
+    """Raise 403 unless `user` may access this specific division value. Use this (or
+    _require_division_access) instead of hand-rolling agent_hub.can_access_division(...)
+    + raise HTTPException(...) per endpoint."""
+    if division and not agent_hub.can_access_division(user, division):
+        raise HTTPException(status_code=403, detail=detail or f"Not authorized for division: {division}")
+
+
+def _require_division_access(
+    authorization: Optional[str],
+    module: str,
+    action: str,
+    division: str,
+) -> dict[str, Any]:
+    """Auth + permission check, plus a hard check that the user may access `division`
+    specifically. Use this for single-record reads/writes; use _require_scoped() instead
+    when filtering a list query."""
+    user = _require_permission(authorization, module, action)
+    _assert_division_access(user, division)
+    return user
+
+
 def _is_admin_user(user: dict[str, Any]) -> bool:
     role = str(user.get("role") or "").strip().lower()
     if role == "admin":
@@ -945,6 +967,17 @@ class UserUpdateRequest(BaseModel):
     @classmethod
     def validate_password(cls, value: Optional[str]) -> Optional[str]:
         if value and len(value) < 8:
+            raise ValueError("Password must be at least 8 characters")
+        return value
+
+
+class UserPasswordResetRequest(BaseModel):
+    password: str
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        if len(value) < 8:
             raise ValueError("Password must be at least 8 characters")
         return value
 
@@ -1944,14 +1977,13 @@ def get_classification_upload(batch_id: int, authorization: Optional[str] = Head
 
 @app.post("/api/classify/brand")
 def classify_brand(body: BrandClassifyRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    user = _require_permission(authorization, "classification_agent", "add")
+    user, division_where, division_params = _require_scoped(authorization, "classification_agent", "add", "subsidiary")
     brand = body.brand.strip()
     if not brand:
         raise HTTPException(status_code=400, detail="brand is required")
     try:
         conditions: list[str] = []
         params: list[Any] = []
-        division_where, division_params = agent_hub.division_row_filter(user, "subsidiary")
         if division_where:
             conditions.append(division_where)
             params.extend(division_params)
@@ -1978,7 +2010,7 @@ def classify_brand(body: BrandClassifyRequest, authorization: Optional[str] = He
 @app.post("/api/classify/subsidiary")
 @app.post("/api/classify/division")
 def classify_subsidiary(body: SubsidiaryClassifyRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    user = _require_permission(authorization, "classification_agent", "add")
+    user, division_where, division_params = _require_scoped(authorization, "classification_agent", "add", "subsidiary")
     subsidiary = body.subsidiary.strip()
     if not subsidiary:
         raise HTTPException(status_code=400, detail="subsidiary is required")
@@ -1986,15 +2018,12 @@ def classify_subsidiary(body: SubsidiaryClassifyRequest, authorization: Optional
         conditions: list[str] = []
         params: list[Any] = []
         if subsidiary.lower() != "all":
-            if not agent_hub.can_access_division(user, subsidiary):
-                raise HTTPException(status_code=403, detail=f"Not authorized for division: {subsidiary}")
+            _assert_division_access(user, subsidiary)
             conditions.append("LOWER(COALESCE(subsidiary, '')) = LOWER(%s)")
             params.append(subsidiary)
-        else:
-            division_where, division_params = agent_hub.division_row_filter(user, "subsidiary")
-            if division_where:
-                conditions.append(division_where)
-                params.extend(division_params)
+        elif division_where:
+            conditions.append(division_where)
+            params.extend(division_params)
         where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         rows = _fetch_inventory_rows(where_clause, params)
         classified_rows = _classify_inventory_rows(rows)
@@ -2300,6 +2329,35 @@ def update_user(user_id: int, body: UserUpdateRequest, authorization: Optional[s
     return {"user": user}
 
 
+@app.put("/api/users/{user_id}/password")
+def reset_user_password(
+    user_id: int,
+    body: UserPasswordResetRequest,
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    """Password-only reset, independent of UserUpdateRequest's full-profile validation
+    (name/phone/designation/etc.) so a legacy row with incomplete data can still have its
+    password reset."""
+    admin_user = _require_admin(authorization)
+    existing = _find_user_by_id(user_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    run_query(
+        "UPDATE users SET password_hash = %s, updated_at = NOW() WHERE id = %s",
+        [_hash_password(body.password), user_id],
+        fetch=False,
+    )
+    _log_activity(
+        action="user.password_reset",
+        actor_user_id=int(admin_user.get("id") or 0),
+        target_type="user",
+        target_id=str(user_id),
+        details={"email": existing.get("email")},
+    )
+    return {"success": True}
+
+
 @app.delete("/api/users/{user_id}")
 def delete_user(user_id: int, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     admin_user = _require_admin(authorization)
@@ -2586,7 +2644,7 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
             f"""
             SELECT sc.sku, sc.classification, sc.priority_score, sc.classified_at
             FROM sku_classification sc
-            JOIN inventory_data inv ON inv.item = sc.sku
+            LEFT JOIN inventory_data inv ON inv.item = sc.sku
             WHERE sc.metadata->>'mirf_flag' = 'true'{joined_and}
             ORDER BY sc.classified_at DESC
             LIMIT 10
@@ -2610,7 +2668,7 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
             f"""
             SELECT sc.sku, sc.priority_score, sc.classified_at
             FROM sku_classification sc
-            JOIN inventory_data inv ON inv.item = sc.sku
+            LEFT JOIN inventory_data inv ON inv.item = sc.sku
             WHERE sc.classification ILIKE '%%dead%%'
               AND sc.classified_at >= NOW() - INTERVAL '30 days'{joined_and}
             ORDER BY sc.priority_score DESC NULLS LAST
@@ -2635,7 +2693,7 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
             f"""
             SELECT sc.sku, sc.classification, sc.priority_score, sc.classified_at
             FROM sku_classification sc
-            JOIN inventory_data inv ON inv.item = sc.sku
+            LEFT JOIN inventory_data inv ON inv.item = sc.sku
             WHERE sc.priority_score >= 75{joined_and}
             ORDER BY sc.priority_score DESC
             LIMIT 8
@@ -2707,7 +2765,7 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
             f"""
             SELECT sc.sku, sc.classification, sc.classified_at
             FROM sku_classification sc
-            JOIN inventory_data inv ON inv.item = sc.sku
+            LEFT JOIN inventory_data inv ON inv.item = sc.sku
             WHERE sc.classified_at >= NOW() - INTERVAL '7 days'{joined_and}
             ORDER BY sc.classified_at DESC
             LIMIT 5
@@ -2793,9 +2851,7 @@ def export_inventory(subsidiary: str = "", authorization: Optional[str] = Header
     if not subsidiary:
         raise HTTPException(status_code=400, detail="subsidiary query param is required")
     try:
-        user = _require_permission(authorization, "inventory", "export")
-        if not agent_hub.can_access_division(user, subsidiary):
-            raise HTTPException(status_code=403, detail=f"Not authorized for division: {subsidiary}")
+        _require_division_access(authorization, "inventory", "export", subsidiary)
         rows = run_query("SELECT * FROM inventory_data WHERE subsidiary = %s ORDER BY item ASC", [subsidiary])
         return {"data": rows, "total": len(rows)}
     except HTTPException:
@@ -2807,10 +2863,8 @@ def export_inventory(subsidiary: str = "", authorization: Optional[str] = Header
 @app.post("/api/inventory")
 def add_inventory(body: dict[str, Any], authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     try:
-        user = _require_permission(authorization, "inventory", "add")
         subsidiary = str(body.get("subsidiary") or "").strip()
-        if subsidiary and not agent_hub.can_access_division(user, subsidiary):
-            raise HTTPException(status_code=403, detail=f"Not authorized for division: {subsidiary}")
+        _require_division_access(authorization, "inventory", "add", subsidiary)
         keys = ["location", "agency_brand", "item", "display_name", "primary_units_type", "primary_stock_unit", "status", "sum_on_hand", "avg_cost", "total_cost", "subsidiary", "product_category", "product_segment", "inventory_number"]
         rows = run_query(
             "INSERT INTO inventory_data (location, agency_brand, item, display_name, primary_units_type, primary_stock_unit, status, sum_on_hand, avg_cost, total_cost, subsidiary, product_category, product_segment, inventory_number) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
@@ -2828,8 +2882,8 @@ def delete_inventory(item: str, authorization: Optional[str] = Header(default=No
     try:
         user = _require_permission(authorization, "inventory", "delete")
         existing = run_query("SELECT subsidiary FROM inventory_data WHERE item = %s LIMIT 1", [item])
-        if existing and not agent_hub.can_access_division(user, existing[0].get("subsidiary") or ""):
-            raise HTTPException(status_code=403, detail="Not authorized for this item's division")
+        if existing:
+            _assert_division_access(user, existing[0].get("subsidiary") or "", "Not authorized for this item's division")
         run_query("DELETE FROM inventory_data WHERE item = %s", [item], fetch=False)
         return {"message": "Record was deleted"}
     except HTTPException:
@@ -2932,6 +2986,27 @@ def create_lead(body: LeadCreateRequest, authorization: Optional[str] = Header(d
         if "leads_data_lead_id_key" in str(exc):
             raise HTTPException(status_code=409, detail=f"Lead ID '{body.lead_id}' already exists") from exc
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/leads/opportunities")
+def list_lead_opportunities(
+    limit: int = Query(50, ge=1, le=200),
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    """Opportunity records created via POST /api/leads (leads_data) — a different,
+    smaller table than the bulk-imported prospect directory served by GET /api/leads
+    (tpc_leads)."""
+    _require_permission(authorization, "leads", "view")
+    rows = run_query(
+        """
+        SELECT id, lead_id, source, amount, status, created_by, created_at, updated_at
+        FROM leads_data
+        ORDER BY created_at DESC
+        LIMIT %s
+        """,
+        [limit],
+    )
+    return {"leads": rows}
 
 
 @app.get("/api/leads")

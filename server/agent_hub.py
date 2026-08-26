@@ -35,8 +35,12 @@ AGENT_REGISTRY: dict[str, dict[str, str]] = {
 }
 
 _DIVISION_KEYS = (
-    "division",
+    # "subsidiary" is the real division name (matches user_divisions()/available_divisions(),
+    # both sourced from inventory_data.subsidiary). "division" is checked after it because on
+    # classification payloads it may instead hold an LLM-assigned short code (e.g. "S01") from
+    # a different taxonomy that would never match a user's authorized divisions.
     "subsidiary",
+    "division",
     "business_division",
     "business_division_no_hierarchy",
 )

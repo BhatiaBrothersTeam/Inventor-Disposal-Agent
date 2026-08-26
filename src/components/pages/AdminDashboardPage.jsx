@@ -7,6 +7,7 @@ import {
   fetchAdminOverview,
   fetchAdminSettings,
   fetchUsers,
+  resetUserPassword,
   updateAdminSetting,
   updateUser,
 } from '../../services/api';
@@ -322,22 +323,7 @@ const AdminDashboardPage = () => {
     setBusyUserId(account.id);
     setResetPasswordError('');
     try {
-      await updateUser(account.id, {
-        name: account.name || '',
-        phone: account.phone || '',
-        email: account.email || '',
-        designation: account.designation || '',
-        company_name: account.company_name || '',
-        divisions: Array.isArray(account.divisions) ? account.divisions : [],
-        profile_preferences:
-          account.profile_preferences && typeof account.profile_preferences === 'object'
-            ? account.profile_preferences
-            : {},
-        role: account.role || 'operator',
-        is_active: Boolean(account.is_active),
-        permissions: account.permission_rows || [],
-        password: resetPasswordValue,
-      });
+      await resetUserPassword(account.id, resetPasswordValue);
       setResetPasswordUser(null);
       await loadAll();
     } catch (e) {

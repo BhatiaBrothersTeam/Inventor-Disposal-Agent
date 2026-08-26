@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Edit, KeyRound, PlusCircle, Save, UserCog } from 'lucide-react';
-import { createUser, fetchDivisions, fetchUsers, updateUser } from '../../services/api';
+import { createUser, fetchDivisions, fetchUsers, resetUserPassword, updateUser } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import './Inventory.css';
 
@@ -256,20 +256,7 @@ const UserManagementPage = () => {
     setResetPasswordSaving(true);
     setResetPasswordError('');
     try {
-      await updateUser(user.id, {
-        name: user.name || '',
-        phone: user.phone || '',
-        email: user.email || '',
-        designation: user.designation || '',
-        company_name: user.company_name || '',
-        divisions: Array.isArray(user.divisions) ? user.divisions : [],
-        profile_preferences:
-          user.profile_preferences && typeof user.profile_preferences === 'object' ? user.profile_preferences : {},
-        role: user.role || 'operator',
-        is_active: Boolean(user.is_active),
-        permissions: user.permission_rows || [],
-        password: resetPasswordValue,
-      });
+      await resetUserPassword(user.id, resetPasswordValue);
       setResetPasswordUser(null);
       await loadUsers();
     } catch (e) {

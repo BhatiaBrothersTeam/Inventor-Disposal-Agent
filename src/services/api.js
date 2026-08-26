@@ -279,6 +279,10 @@ export const addLead = async (data) => {
   return apiFetch('/leads', { method: 'POST', body: data });
 };
 
+export const fetchLeadOpportunities = async (limit = 50) => {
+  return apiFetch(`/leads/opportunities?limit=${encodeURIComponent(limit)}`);
+};
+
 export const fetchLeads = async (page = 1, limit = 100, search = '', filters = {}) => {
   try {
     const params = new URLSearchParams({ page, limit, search });
@@ -789,6 +793,10 @@ export const updateUser = async (userId, payload) => {
     throw new Error(parseApiError(body, 'Failed to update user'));
   }
   return res.json();
+};
+
+export const resetUserPassword = async (userId, password) => {
+  return apiFetch(`/users/${userId}/password`, { method: 'PUT', body: { password } });
 };
 
 export const deleteUser = async (userId) => {
