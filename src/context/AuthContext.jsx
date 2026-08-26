@@ -1,6 +1,6 @@
 /* eslint-disable react-refresh/only-export-components */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { fetchCurrentUser, loginUser } from '../services/api';
+import { AUTH_EXPIRED_EVENT, fetchCurrentUser, loginUser } from '../services/api';
 import { hasFeatureAccess } from '../auth/permissions';
 
 const AuthContext = createContext(null);
@@ -23,7 +23,13 @@ const loadStoredAuth = () => {
 };
 
 export const AuthProvider = ({ children }) => {
-  const stored = loadStoredAuth();
+  // Captured once at mount, not recomputed on every render — loadStoredAuth() reads
+  // localStorage, and login()/logout() also write to localStorage, so recomputing
+  // `stored` on every render made the bootstrap effect below (keyed on stored.token)
+  // re-fire right after every login, re-validating the brand-new token against
+  // /api/me a second time and silently logging the user back out if that duplicate
+  // call ever failed or returned an unexpected shape.
+  const [stored] = useState(() => loadStoredAuth());
   const [user, setUser] = useState(stored.user);
   const [token, setToken] = useState(stored.token);
   const [isLoading, setIsLoading] = useState(true);
@@ -65,6 +71,15 @@ export const AuthProvider = ({ children }) => {
 
     bootstrap();
   }, [clearAuth, persistAuth, stored.token]);
+
+  useEffect(() => {
+    // Any API call that gets a 401 (expired/invalid token) dispatches this event so the
+    // whole app drops back to a logged-out state and redirects to /login, instead of each
+    // page silently failing or showing stale/empty data.
+    const handleExpired = () => clearAuth();
+    window.addEventListener(AUTH_EXPIRED_EVENT, handleExpired);
+    return () => window.removeEventListener(AUTH_EXPIRED_EVENT, handleExpired);
+  }, [clearAuth]);
 
   const login = useCallback(async (email, password) => {
     const response = await loginUser(email, password);

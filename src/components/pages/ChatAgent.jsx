@@ -2,12 +2,14 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Send, Bot, User, Sparkles, Trash2, Copy, Check, AlertTriangle, TrendingDown, Target, Zap, BarChart2 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { downloadExcelFromRows, downloadPdfFromRows } from '../../utils/agentExport';
+import { AUTH_EXPIRED_EVENT } from '../../services/api';
 import ClassificationControls from './ClassificationControls';
 import './ChatAgent.css';
 
 const API_URL = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api').replace(/\/$/, '');
 const CHAT_TIMEOUT_MS = 30000;
 const TOKEN_KEY = 'inventory.auth.token';
+const USER_KEY = 'inventory.auth.user';
 
 function getStoredToken() {
   try {
@@ -15,6 +17,16 @@ function getStoredToken() {
   } catch {
     return null;
   }
+}
+
+function handleAuthExpired() {
+  try {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(USER_KEY);
+  } catch {
+    /* storage unavailable */
+  }
+  window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
 }
 
 const SUGGESTIONS = [
@@ -87,6 +99,9 @@ async function postJson(path, payload, signal) {
 
   const body = await parseResponseBody(response);
   if (!response.ok) {
+    if (response.status === 401) {
+      handleAuthExpired();
+    }
     const message = isRecord(body)
       ? body.detail || body.error || `Request failed with status ${response.status}`
       : `Request failed with status ${response.status}`;

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import GenericListView from './GenericListView';
-import { fetchSuppliers, fetchCustomers, fetchLeads, uploadLeads, fetchSales, fetchSalesKPIs, fetchSalesFilterOptions, fetchAgentReports, fetchAgentReport, fetchAgentReportFilterOptions, fetchAgentActivity, deleteAgentReport } from '../../services/api';
+import { fetchSuppliers, fetchCustomers, fetchLeads, fetchLeadOpportunities, uploadLeads, fetchSales, fetchSalesKPIs, fetchSalesFilterOptions, fetchAgentReports, fetchAgentReport, fetchAgentReportFilterOptions, fetchAgentActivity, deleteAgentReport } from '../../services/api';
 import './ExtraPages.css';
 import { getGeneratedReports, removeGeneratedReport, reportsUpdatedEvent } from '../../utils/reportRegistry';
 import { downloadCsvFromRows, downloadExcelFromRows, downloadPdfFromRows } from '../../utils/agentExport';
@@ -318,6 +318,11 @@ export const Leads = () => {
   const [uploadSummary, setUploadSummary] = useState(null);
   const [uploadError, setUploadError] = useState('');
   const fileInputRef = useRef(null);
+  const [opportunities, setOpportunities] = useState([]);
+
+  useEffect(() => {
+    fetchLeadOpportunities().then((res) => setOpportunities(res?.leads || [])).catch(() => setOpportunities([]));
+  }, []);
 
   const LEAD_COLS = [
     { key: 'lead_id', label: 'Lead ID', render: (v) => <span className="badge">#{v}</span> },
@@ -528,6 +533,36 @@ export const Leads = () => {
       {uploadError && (
         <div className="widget-box" style={{ marginBottom: 20, padding: '12px 16px', borderLeft: '4px solid #ef4444', color: '#991b1b' }}>
           {uploadError}
+        </div>
+      )}
+
+      {opportunities.length > 0 && (
+        <div className="widget-box" style={{ marginBottom: 20, padding: 0, overflow: 'hidden' }}>
+          <h3 className="widget-header" style={{ margin: '16px 20px 0' }}>Added Leads (Opportunities)</h3>
+          <div style={{ overflowX: 'auto' }}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Lead ID</th>
+                  <th>Source</th>
+                  <th>Amount</th>
+                  <th>Status</th>
+                  <th>Created</th>
+                </tr>
+              </thead>
+              <tbody>
+                {opportunities.map((row) => (
+                  <tr key={row.id}>
+                    <td><span className="badge">{row.lead_id}</span></td>
+                    <td>{row.source}</td>
+                    <td>{row.amount || '—'}</td>
+                    <td>{row.status}</td>
+                    <td>{row.created_at ? new Date(row.created_at).toLocaleString() : '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 

@@ -6,8 +6,8 @@ import {
   fetchAdminActivityLogs,
   fetchAdminOverview,
   fetchAdminSettings,
-  fetchUserPassword,
   fetchUsers,
+  resetUserPassword,
   updateAdminSetting,
   updateUser,
 } from '../../services/api';
@@ -109,7 +109,10 @@ const AdminDashboardPage = () => {
   const [form, setForm] = useState(emptyForm);
 
   const [settingsSaving, setSettingsSaving] = useState(false);
-  const [passwordPreview, setPasswordPreview] = useState(null);
+  const [resetPasswordUser, setResetPasswordUser] = useState(null);
+  const [resetPasswordValue, setResetPasswordValue] = useState('');
+  const [resetPasswordConfirm, setResetPasswordConfirm] = useState('');
+  const [resetPasswordError, setResetPasswordError] = useState('');
   const [busyUserId, setBusyUserId] = useState(null);
 
   const hasAnyPermission = useMemo(
@@ -299,17 +302,32 @@ const AdminDashboardPage = () => {
     }
   };
 
-  const handleViewPassword = async (account) => {
+  const openResetPassword = (account) => {
+    setResetPasswordUser(account);
+    setResetPasswordValue('');
+    setResetPasswordConfirm('');
+    setResetPasswordError('');
+  };
+
+  const handleResetPassword = async (event) => {
+    event.preventDefault();
+    if (resetPasswordValue.length < 8) {
+      setResetPasswordError('Password must be at least 8 characters.');
+      return;
+    }
+    if (resetPasswordValue !== resetPasswordConfirm) {
+      setResetPasswordError('Passwords do not match.');
+      return;
+    }
+    const account = resetPasswordUser;
     setBusyUserId(account.id);
+    setResetPasswordError('');
     try {
-      const result = await fetchUserPassword(account.id);
-      setPasswordPreview({
-        email: result.email,
-        password: result.password,
-        passwordType: result.password_type,
-      });
+      await resetUserPassword(account.id, resetPasswordValue);
+      setResetPasswordUser(null);
+      await loadAll();
     } catch (e) {
-      setError(e.message || 'Unable to load password data');
+      setResetPasswordError(e.message || 'Unable to reset password');
     } finally {
       setBusyUserId(null);
     }
@@ -423,10 +441,10 @@ const AdminDashboardPage = () => {
                         </button>
                         <button
                           className="secondary-btn small"
-                          onClick={() => handleViewPassword(account)}
+                          onClick={() => openResetPassword(account)}
                           disabled={busyUserId === account.id}
                         >
-                          View Password
+                          Reset Password
                         </button>
                         {currentUser?.id !== account.id && (
                           <button
@@ -446,17 +464,37 @@ const AdminDashboardPage = () => {
             </table>
           </div>
 
-          {passwordPreview && (
-            <div className="admin-password-preview">
-              <h3>Password Record</h3>
-              <p><strong>User:</strong> {passwordPreview.email}</p>
-              <p><strong>Type:</strong> {passwordPreview.passwordType}</p>
-              <pre>{passwordPreview.password}</pre>
-              <div className="admin-inline-actions">
-                <button className="secondary-btn" onClick={() => navigator.clipboard?.writeText(passwordPreview.password || '')}>Copy</button>
-                <button className="secondary-btn" onClick={() => setPasswordPreview(null)}>Close</button>
+          {resetPasswordUser && (
+            <form className="admin-password-preview" onSubmit={handleResetPassword}>
+              <h3>Reset Password</h3>
+              <p><strong>User:</strong> {resetPasswordUser.email}</p>
+              <div className="admin-form-grid">
+                <div>
+                  <label>New Password *</label>
+                  <input
+                    type="password"
+                    value={resetPasswordValue}
+                    onChange={(e) => setResetPasswordValue(e.target.value)}
+                    autoFocus
+                  />
+                </div>
+                <div>
+                  <label>Confirm New Password *</label>
+                  <input
+                    type="password"
+                    value={resetPasswordConfirm}
+                    onChange={(e) => setResetPasswordConfirm(e.target.value)}
+                  />
+                </div>
               </div>
-            </div>
+              {resetPasswordError && <p style={{ color: '#dc2626' }}>{resetPasswordError}</p>}
+              <div className="admin-inline-actions">
+                <button type="submit" className="secondary-btn" disabled={busyUserId === resetPasswordUser.id}>
+                  {busyUserId === resetPasswordUser.id ? 'Saving...' : 'Save New Password'}
+                </button>
+                <button type="button" className="secondary-btn" onClick={() => setResetPasswordUser(null)}>Cancel</button>
+              </div>
+            </form>
           )}
 
           {formOpen && (

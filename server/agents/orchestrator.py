@@ -16,14 +16,19 @@ except ImportError:
     from db import extract_json, get_llm_model, get_openai, run_query
 
 try:
+    from .. import agent_hub
+except ImportError:
+    import agent_hub
+
+try:
     from .classification import classify_sku
     from .strategy import generate_strategy
-    from .execution import generate_execution_plan
+    from .execution import generate_execution_plan, save_learning_event
     from .responsibilities import build_responsibility_bundle
 except ImportError:
     from agents.classification import classify_sku
     from agents.strategy import generate_strategy
-    from agents.execution import generate_execution_plan
+    from agents.execution import generate_execution_plan, save_learning_event
     from agents.responsibilities import build_responsibility_bundle
 
 # ── General chat tools ──────────────────────────────────────────────────────
@@ -95,11 +100,16 @@ def _compact(rows: list[dict], max_str: int = 60) -> list[dict]:
     ]
 
 
-def _execute_tool(name: str, args: dict[str, Any]) -> Any:
+def _execute_tool(name: str, args: dict[str, Any], allowed_divisions: list[str] | None = None) -> Any:
     limit = min(int(args.get("limit") or 8), 20)
 
     if name == "query_inventory":
         conds, params = [], []
+        # Division-restricted users must never see other divisions' inventory through the
+        # chat tool-calling path, regardless of what subsidiary the model asks for.
+        if allowed_divisions:
+            conds.append("LOWER(subsidiary) = ANY(%s)")
+            params.append([d.lower() for d in allowed_divisions])
         if args.get("subsidiary"):
             conds.append("subsidiary = %s")
             params.append(args["subsidiary"])
@@ -124,12 +134,12 @@ def _execute_tool(name: str, args: dict[str, Any]) -> Any:
         where = ""
         if args.get("search"):
             sv = f"%{args['search']}%"
-            where = "WHERE name ILIKE %s OR email ILIKE %s OR primary_contact ILIKE %s"
+            where = "WHERE customer_name ILIKE %s OR email ILIKE %s OR primary_contact ILIKE %s"
             params.extend([sv, sv, sv])
         params.append(limit)
         return _compact(
             run_query(
-                f"SELECT name, outlet_classification, email, phone, primary_contact FROM customer_data {where} ORDER BY name ASC LIMIT %s",
+                f"SELECT customer_name, outlet_classification, email, phone, primary_contact FROM customer_data {where} ORDER BY customer_name ASC LIMIT %s",
                 params,
             )
         )
@@ -198,7 +208,10 @@ def _extract_content(message: Any) -> str:
     return str(content or "")
 
 
-def _run_general_chat(messages: list[dict[str, Any]]) -> str:
+_MAX_TOOL_CALL_ROUNDS = 6
+
+
+def _run_general_chat(messages: list[dict[str, Any]], allowed_divisions: list[str] | None = None) -> str:
     conversation = [{"role": "system", "content": _SYSTEM_PROMPT}, *messages]
     response = get_openai().chat.completions.create(
         model=get_llm_model(),
@@ -209,12 +222,14 @@ def _run_general_chat(messages: list[dict[str, Any]]) -> str:
     assistant_msg = response.choices[0].message
     tool_calls = _extract_tool_calls(assistant_msg)
 
-    while tool_calls:
+    rounds = 0
+    while tool_calls and rounds < _MAX_TOOL_CALL_ROUNDS:
+        rounds += 1
         conversation.append(_message_to_dict(assistant_msg))
         tool_results = []
         for tc in tool_calls:
             try:
-                result = _execute_tool(tc["name"], json.loads(tc["arguments"] or "{}"))
+                result = _execute_tool(tc["name"], json.loads(tc["arguments"] or "{}"), allowed_divisions)
             except Exception as exc:
                 result = {"error": str(exc)}
             tool_results.append({"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(result)})
@@ -518,9 +533,10 @@ def _log_conversation(role: str, content: str, agent_response: dict | None = Non
         return None  # Non-critical — never fail the request over logging
 
 
-def run_orchestrator(messages: list[dict[str, Any]]) -> dict[str, Any]:
+def run_orchestrator(messages: list[dict[str, Any]], requesting_user: dict[str, Any] | None = None) -> dict[str, Any]:
     last_user_msg = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), "")
     user_log = _log_conversation("user", last_user_msg)
+    allowed_divisions = agent_hub.user_divisions(requesting_user) if requesting_user else []
 
     history_request = _detect_history_request(last_user_msg)
     if history_request.get("is_history"):
@@ -551,7 +567,15 @@ def run_orchestrator(messages: list[dict[str, Any]]) -> dict[str, Any]:
     if intent_data.get("intent") == "DISPOSAL" and sku:
         classification = classify_sku(sku)
 
-        if "error" in classification:
+        access_denied = False
+        if requesting_user is not None and "error" not in classification:
+            # Prefer "subsidiary" (real division name) over "division" (may be an LLM-assigned
+            # short code like "S01" in a different taxonomy than the user's authorized divisions).
+            item_division = classification.get("subsidiary") or classification.get("division") or ""
+            if not agent_hub.can_access_division(requesting_user, item_division):
+                access_denied = True
+
+        if "error" in classification or access_denied:
             reply = (
                 f"**No item found** matching `{sku}` in the inventory database.\n\n"
                 "Try using the exact item code or part of the display name."
@@ -578,6 +602,7 @@ def run_orchestrator(messages: list[dict[str, Any]]) -> dict[str, Any]:
 
         # Persist strategy result to sku_strategy table
         _save_strategy(classification, strategy)
+        save_learning_event(classification, strategy, execution)
 
         result = {
             "type": "disposal",
@@ -595,7 +620,7 @@ def run_orchestrator(messages: list[dict[str, Any]]) -> dict[str, Any]:
         return result
 
     # General chat path
-    reply = _run_general_chat(messages)
+    reply = _run_general_chat(messages, allowed_divisions)
     assistant_log = _log_conversation("assistant", reply)
     return {
         "type": "general",

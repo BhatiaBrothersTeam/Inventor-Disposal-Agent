@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { ArrowLeft, Save } from 'lucide-react';
-import { addInventoryItem, addSupplier, addCustomer } from '../../services/api';
+import { addInventoryItem, addSupplier, addCustomer, addLead } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import './Inventory.css';
 
@@ -63,26 +63,12 @@ const MODULE_CONFIG = {
     title: 'Add Lead',
     subtitle: 'Create a new sales lead opportunity',
     backPath: '/leads',
-    apiFn: null,
+    apiFn: addLead,
     fields: [
-      { name: 'order', label: 'Lead ID', type: 'text', required: true, placeholder: '#LEAD-001' },
-      { name: 'supplier', label: 'Source', type: 'text', required: true },
-      { name: 'amount', label: 'Opportunity Value', type: 'text', required: true, placeholder: '$0.00' },
+      { name: 'lead_id', label: 'Lead ID', type: 'text', required: true, placeholder: '#LEAD-001' },
+      { name: 'source', label: 'Source', type: 'text', required: true },
+      { name: 'amount', label: 'Opportunity Value', type: 'text', placeholder: '$0.00' },
       { name: 'status', label: 'Status', type: 'select', required: true, options: ['New', 'Qualified', 'Negotiation', 'Closed Won', 'Closed Lost'] },
-    ],
-  },
-  sales: {
-    addPermission: 'sales.add',
-    title: 'Add Sales Record',
-    subtitle: 'Record a new sale or invoice',
-    backPath: '/sales',
-    apiFn: null,
-    fields: [
-      { name: 'invoice', label: 'Invoice No.', type: 'text', required: true, placeholder: '#INV-001' },
-      { name: 'date', label: 'Date', type: 'date', required: true },
-      { name: 'customer', label: 'Customer', type: 'text', required: true },
-      { name: 'total', label: 'Total Amount', type: 'text', required: true, placeholder: '$0.00' },
-      { name: 'status', label: 'Status', type: 'select', required: true, options: ['Paid', 'Pending', 'Overdue', 'Cancelled'] },
     ],
   },
 };

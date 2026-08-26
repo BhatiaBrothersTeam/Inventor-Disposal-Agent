@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Search, Edit, Trash2, RefreshCw, FileDown, Plus } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { fetchInventory, deleteInventoryItem, fetchInventoryExportBySubsidiary } from '../../services/api';
+import { fetchInventory, deleteInventoryItem, fetchInventoryExportBySubsidiary, fetchSubsidiaries } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import './Inventory.css';
 
@@ -18,25 +18,10 @@ const Inventory = () => {
   const [totalPages, setTotalPages] = useState(1);
   const [totalRecords, setTotalRecords] = useState(0);
   const [pageSize, setPageSize] = useState(10);
-  const subsidiaries = [
-    'V V AND SONS LLC',
-    'SUPER GENERAL TRADING CO. LLC',
-    'BHATIA BROTHERS FZE',
-    'OILFIELD SUPPLY CENTER',
-    'TECHNICAL PARTS EST (Abu Dhabi)',
-    'BHATIA BROTHERS & PARTNERS LLC',
-    'TECHNICAL PARTS EST (Al Ain)',
-    'BHATIA BROTHERS (RAK)',
-    'TECHNICAL PARTS CO (QATAR)',
-    'BHATIA BROTHERS (SHARJAH)',
-    'PETROGULF WLL',
-    'JET FOOD COLD STORES',
-    'GULF DETECTION LLC',
-    'TPC FZE',
-    'OSCARS GRAND CELLAR',
-  ];
+  const [subsidiaries, setSubsidiaries] = useState([]);
   const [selectedSubsidiary, setSelectedSubsidiary] = useState('');
   const [exportingSubsidiary, setExportingSubsidiary] = useState(false);
+  const [error, setError] = useState('');
 
   const canAdd = hasFeature('inventory.add');
   const canEdit = hasFeature('inventory.edit');
@@ -45,11 +30,18 @@ const Inventory = () => {
 
   const loadData = React.useCallback(async (currentPage = 1, searchQuery = '', limit = pageSize, subsidiary = '') => {
     setLoading(true);
-    const response = await fetchInventory(currentPage, limit, searchQuery, subsidiary);
-    setItems(response.data);
-    setTotalPages(response.totalPages);
-    setTotalRecords(response.total);
-    setLoading(false);
+    setError('');
+    try {
+      const response = await fetchInventory(currentPage, limit, searchQuery, subsidiary);
+      setItems(response.data);
+      setTotalPages(response.totalPages);
+      setTotalRecords(response.total);
+    } catch (e) {
+      setError(e.message || 'Failed to load inventory');
+      setItems([]);
+    } finally {
+      setLoading(false);
+    }
   }, [pageSize]);
 
   useEffect(() => {
@@ -59,6 +51,10 @@ const Inventory = () => {
 
     return () => clearTimeout(delayDebounceFn);
   }, [page, searchTerm, pageSize, selectedSubsidiary, loadData]);
+
+  useEffect(() => {
+    fetchSubsidiaries().then(setSubsidiaries).catch(() => setSubsidiaries([]));
+  }, []);
 
   const handleExport = () => {
     if (items.length === 0) return;
@@ -106,8 +102,13 @@ const Inventory = () => {
   const filteredItems = items;
 
   const handleDelete = async (itemNo) => {
-    await deleteInventoryItem(itemNo);
-    setItems(items.filter(item => item.item !== itemNo));
+    setError('');
+    try {
+      await deleteInventoryItem(itemNo);
+      setItems(items.filter(item => item.item !== itemNo));
+    } catch (e) {
+      setError(e.message || 'Failed to delete item');
+    }
   };
 
   return (
@@ -128,6 +129,8 @@ const Inventory = () => {
           <span>Refresh</span>
         </button>
       </div>
+
+      {error && <p style={{ color: '#dc2626', marginBottom: 12 }}>{error}</p>}
 
       <div className="inventory-card">
         <div className="inventory-actions" style={{display:'flex', justifyContent:'space-between', alignItems:'center', flexWrap:'wrap', gap:'16px'}}>
