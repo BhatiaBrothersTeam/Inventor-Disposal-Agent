@@ -1,5 +1,5 @@
 # Logs
-logs
+logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
@@ -7,38 +7,45 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
+# Node.js dependencies and build output
+node_modules/
+dist/
+dist-ssr/
 *.local
 
 # Python virtual environments
-.venv
-**/.venv
+.venv/
+venv/
+**/.venv/
+**/venv/
+
+# Python cache and test output
+__pycache__/
+**/__pycache__/
+.pytest_cache/
+**/.pytest_cache/
+*.py[cod]
+
+# Environment secrets
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Allow example environment files
+!.env.example
+!**/.env.example
+
+# Database backups
+postgres_backup.dump
 
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
-.idea
+.idea/
 .DS_Store
 *.suo
 *.ntvs*
 *.njsproj
 *.sln
 *.sw?
-server/agents/__pycache__
-# Environment secrets
-.env
-.env.*
-**/.env
-**/.env.*
-!.env.example
-!**/.env.example
-
-# Python cache
-__pycache__/
-**/__pycache__/
-server/.venv/
-postgres_backup.dump
-**/__pycache__/
-*.py[cod]
