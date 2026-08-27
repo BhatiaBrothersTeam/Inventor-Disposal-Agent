@@ -4,8 +4,8 @@
   "description": "FastAPI backend for Inventory Dashboard",
   "main": "main.py",
   "scripts": {
-    "start": ".venv\\Scripts\\python -m uvicorn main:app --host 127.0.0.1 --port 8000",
-    "dev": ".venv\\Scripts\\python -m uvicorn main:app --reload --host 127.0.0.1 --port 8000"
+    "start": ".venv\\Scripts\\python -m uvicorn main:app --http h11 --host 127.0.0.1 --port 8001",
+    "dev": ".venv\\Scripts\\python -m uvicorn main:app --reload --http h11 --host 127.0.0.1 --port 8001"
   },
   "dependencies": {}
 }

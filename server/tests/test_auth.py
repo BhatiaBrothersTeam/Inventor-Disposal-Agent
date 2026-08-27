@@ -2,6 +2,7 @@
 Auth tests: password hashing (including the legacy-plaintext upgrade path), login,
 and confirmation that the plaintext password-reveal endpoint is gone for good.
 """
+from main import UserCreateRequest
 from tests.conftest import auth_headers, create_user, login
 
 
@@ -23,6 +24,20 @@ def test_login_wrong_password_rejected(client, db_module):
 def test_login_unknown_email_rejected(client):
     response = client.post("/api/login", json={"email": "nobody@example.com", "password": "Whatever123"})
     assert response.status_code == 401
+
+
+def test_user_role_validation_is_case_insensitive():
+    for role in ["admin", "Admin", "manager", "Manager", "operator", "Operator", "viewer", "Viewer"]:
+        user = UserCreateRequest(
+            name="Test User",
+            phone="1234567890",
+            email="rolecheck@example.com",
+            designation="Tester",
+            company_name="Example Inc",
+            password="Correct123",
+            role=role,
+        )
+        assert user.role.lower() in {"admin", "manager", "operator", "viewer"}
 
 
 def test_legacy_plaintext_password_is_upgraded_to_bcrypt_on_login(client, db_module):

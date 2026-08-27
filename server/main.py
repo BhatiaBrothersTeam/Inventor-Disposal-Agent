@@ -94,7 +94,7 @@ _PERMISSION_MODULES = [
     "profile",
 ]
 
-_ALLOWED_USER_ROLES = {"Admin", "Manager", "Operator", "Viewer"}
+_ALLOWED_USER_ROLES = {"admin", "manager", "operator", "viewer"}
 
 _AGENT_UPLOAD_PERMISSION_MAP = {
     "strategy": "strategy_agent",

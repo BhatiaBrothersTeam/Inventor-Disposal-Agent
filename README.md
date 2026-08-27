@@ -63,16 +63,16 @@ JWT_EXPIRE_MINUTES=120
 5. Start the backend:
 
 ```bash
-uvicorn main:app --reload --host 127.0.0.1 --port 8000
+uvicorn main:app --reload --http h11 --host 127.0.0.1 --port 8001
 ```
 
-Backend runs on `http://127.0.0.1:8000`.
+Backend runs on `http://127.0.0.1:8001`.
 
 ## API Base URL
 
 The frontend uses:
 
-`http://127.0.0.1:8000/api`
+`http://127.0.0.1:8001/api`
 
 No frontend API URL changes are needed after this migration.
 
@@ -87,12 +87,11 @@ Core authentication endpoints:
 
 Both endpoints return a JWT access token and authenticated user payload.
 
-Default demo credentials:
+Default local demo credentials:
 
-- `admin / Admin@123` (System Administrator)
-- `manager / Manager@123` (Operations Manager)
-- `analyst / Analyst@123` (Sales Analyst)
-- `operator / Operator@123` (Inventory Operator)
+- `devops12@bhatia.com / Admin@123` (System Administrator)
+
+The login form expects an email address. Additional users must be created by an administrator.
 
 Behavior:
 

@@ -1,6 +1,6 @@
 const API_BASE =
   import.meta.env.VITE_API_URL ||
-  `http://${window.location.hostname || '127.0.0.1'}:8000/api`;
+  `http://${window.location.hostname || '127.0.0.1'}:8001/api`;
 
 const parseApiError = (payload, fallbackMessage) => {
   if (!payload) return fallbackMessage;
