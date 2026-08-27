@@ -38,3 +38,7 @@ server/agents/__pycache__
 # Python cache
 __pycache__/
 **/__pycache__/
+server/.venv/
+postgres_backup.dump
+**/__pycache__/
+*.py[cod]

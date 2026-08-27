@@ -7,6 +7,7 @@ from pathlib import Path
 import logging
 from typing import Any, Optional
 
+import bcrypt
 import jwt
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query
@@ -30,22 +31,29 @@ try:
     from agents.orchestrator import run_orchestrator
     from agents.classification import classify_inventory_record, classify_sku
     from agents.strategy import generate_strategy, run_weekly_strategy
-    from agents.execution import generate_execution_plan, run_execution_batch
+    from agents.execution import generate_execution_plan, run_execution_batch, save_learning_event
     from agents.responsibilities import build_marketplace_recommendation_agent, build_responsibility_bundle
 except ModuleNotFoundError:
     from server.agents.orchestrator import run_orchestrator
     from server.agents.classification import classify_inventory_record, classify_sku
     from server.agents.strategy import generate_strategy, run_weekly_strategy
-    from server.agents.execution import generate_execution_plan, run_execution_batch
+    from server.agents.execution import generate_execution_plan, run_execution_batch, save_learning_event
     from server.agents.responsibilities import build_marketplace_recommendation_agent, build_responsibility_bundle
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 logger = logging.getLogger(__name__)
 
+_DEFAULT_FRONTEND_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+_FRONTEND_ORIGINS = [
+    origin.strip()
+    for origin in (os.getenv("FRONTEND_ORIGIN") or _DEFAULT_FRONTEND_ORIGINS).split(",")
+    if origin.strip()
+]
+
 app = FastAPI(title="Inventory Backend API", version="2.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_FRONTEND_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -190,6 +198,45 @@ def _require_permission(authorization: Optional[str], module: str, action: str) 
     return user
 
 
+def _require_scoped(
+    authorization: Optional[str],
+    module: str,
+    action: str,
+    column: str,
+) -> tuple[dict[str, Any], str, list[Any]]:
+    """Auth + permission check, plus a ready-to-use division row filter for `column`.
+
+    Returns (user, where_fragment, params). where_fragment has no leading WHERE/AND and
+    is "" when the user is unrestricted (admin, or no divisions assigned) — only append
+    it to a query's conditions when it's non-empty.
+    """
+    user = _require_permission(authorization, module, action)
+    where, params = agent_hub.division_row_filter(user, column)
+    return user, where, params
+
+
+def _assert_division_access(user: dict[str, Any], division: str, detail: Optional[str] = None) -> None:
+    """Raise 403 unless `user` may access this specific division value. Use this (or
+    _require_division_access) instead of hand-rolling agent_hub.can_access_division(...)
+    + raise HTTPException(...) per endpoint."""
+    if division and not agent_hub.can_access_division(user, division):
+        raise HTTPException(status_code=403, detail=detail or f"Not authorized for division: {division}")
+
+
+def _require_division_access(
+    authorization: Optional[str],
+    module: str,
+    action: str,
+    division: str,
+) -> dict[str, Any]:
+    """Auth + permission check, plus a hard check that the user may access `division`
+    specifically. Use this for single-record reads/writes; use _require_scoped() instead
+    when filtering a list query."""
+    user = _require_permission(authorization, module, action)
+    _assert_division_access(user, division)
+    return user
+
+
 def _is_admin_user(user: dict[str, Any]) -> bool:
     role = str(user.get("role") or "").strip().lower()
     if role == "admin":
@@ -255,14 +302,28 @@ def _normalize_division_list(value: Any) -> list[str]:
     return sorted(set(cleaned))
 
 
+_BCRYPT_PREFIXES = ("$2a$", "$2b$", "$2y$")
+
+
+def _is_bcrypt_hash(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith(_BCRYPT_PREFIXES)
+
+
 def _hash_password(raw: str) -> str:
-    # Intentionally storing plain text passwords per current project requirement.
-    return raw
+    return bcrypt.hashpw(str(raw or "").encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
 def _verify_password(raw: str, password_hash: str) -> bool:
-    # Intentionally plain text comparison per current project requirement.
-    return str(raw or "") == str(password_hash or "")
+    stored = str(password_hash or "")
+    raw_bytes = str(raw or "").encode("utf-8")
+    if _is_bcrypt_hash(stored):
+        try:
+            return bcrypt.checkpw(raw_bytes, stored.encode("utf-8"))
+        except ValueError:
+            return False
+    # Legacy plaintext row from before password hashing was introduced.
+    # login() upgrades this row to a bcrypt hash immediately after a successful match.
+    return raw_bytes == stored.encode("utf-8")
 
 
 def _log_activity(
@@ -286,8 +347,6 @@ def _public_user(user: dict[str, str]) -> dict[str, Any]:
     uid = int(user.get("id") or 0)
     permission_rows = _fetch_user_permissions_rows(uid) if uid > 0 else []
     permissions = _normalize_permissions(permission_rows)
-    if "leads.view" not in permissions:
-        permissions.append("leads.view")
     if _is_admin_user({"role": user.get("role"), "permissions": permissions}):
         permissions = sorted(
             set(permissions).union({
@@ -371,197 +430,14 @@ def _get_user_from_auth_header(authorization: Optional[str]) -> dict[str, Any]:
 def handle_database_unavailable(_: Request, exc: DatabaseUnavailableError) -> JSONResponse:
     return JSONResponse(status_code=503, content={"detail": str(exc)})
 
-_CREATE_TABLES_SQL = """
-CREATE TABLE IF NOT EXISTS conversation_logs (
-    id             SERIAL PRIMARY KEY,
-    role           VARCHAR(20)  NOT NULL,
-    content        TEXT,
-    agent_response JSONB,
-    created_at     TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS sku_classification (
-    id             SERIAL PRIMARY KEY,
-    sku            VARCHAR(200),
-    item_name      TEXT,
-    classification VARCHAR(50),
-    priority_score NUMERIC,
-    age_bucket     VARCHAR(50),
-    classified_at  TIMESTAMP DEFAULT NOW(),
-    metadata       JSONB
-);
-
-CREATE TABLE IF NOT EXISTS sku_strategy (
-    id                  SERIAL PRIMARY KEY,
-    sku                 VARCHAR(200),
-    item_name           TEXT,
-    strategy            VARCHAR(100),
-    discount_band       VARCHAR(100),
-    urgency             VARCHAR(50),
-    escalation          VARCHAR(100),
-    expected_recovery   NUMERIC,
-    marketplaces        JSONB,
-    action_steps        JSONB,
-    reasoning           TEXT,
-    full_output         JSONB,
-    created_at          TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS users (
-    id             SERIAL PRIMARY KEY,
-    name           VARCHAR(120) NOT NULL,
-    phone          VARCHAR(40),
-    email          VARCHAR(255) NOT NULL UNIQUE,
-    designation    VARCHAR(120) NOT NULL DEFAULT 'Operator',
-    company_name   VARCHAR(160) NOT NULL DEFAULT '',
-    profile_preferences JSONB NOT NULL DEFAULT '{}'::jsonb,
-    role           VARCHAR(40) NOT NULL DEFAULT 'user',
-    password_hash  TEXT NOT NULL,
-    is_active      BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at     TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS user_permissions (
-    id             SERIAL PRIMARY KEY,
-    user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    module_name    VARCHAR(80) NOT NULL,
-    can_view       BOOLEAN NOT NULL DEFAULT FALSE,
-    can_add        BOOLEAN NOT NULL DEFAULT FALSE,
-    can_edit       BOOLEAN NOT NULL DEFAULT FALSE,
-    can_delete     BOOLEAN NOT NULL DEFAULT FALSE,
-    can_export     BOOLEAN NOT NULL DEFAULT FALSE,
-    can_approve    BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at     TIMESTAMP DEFAULT NOW(),
-    updated_at     TIMESTAMP DEFAULT NOW(),
-    UNIQUE(user_id, module_name)
-);
-
-CREATE TABLE IF NOT EXISTS system_settings (
-    key            VARCHAR(120) PRIMARY KEY,
-    value          JSONB NOT NULL,
-    updated_by     INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    updated_at     TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS activity_logs (
-    id             SERIAL PRIMARY KEY,
-    action         VARCHAR(120) NOT NULL,
-    actor_user_id  INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    target_type    VARCHAR(80) NOT NULL,
-    target_id      VARCHAR(120),
-    details        JSONB,
-    created_at     TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS classification_upload_batches (
-    id                 SERIAL PRIMARY KEY,
-    file_name          VARCHAR(255) NOT NULL,
-    uploaded_by        INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    total_records      INTEGER NOT NULL DEFAULT 0,
-    processed_records  INTEGER NOT NULL DEFAULT 0,
-    failed_records     INTEGER NOT NULL DEFAULT 0,
-    status             VARCHAR(40) NOT NULL DEFAULT 'processing',
-    started_at         TIMESTAMP DEFAULT NOW(),
-    completed_at       TIMESTAMP,
-    metadata           JSONB,
-    created_at         TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS classification_upload_items (
-    id                 SERIAL PRIMARY KEY,
-    batch_id           INTEGER NOT NULL REFERENCES classification_upload_batches(id) ON DELETE CASCADE,
-    row_number         INTEGER NOT NULL,
-    sku                VARCHAR(200),
-    item_name          TEXT,
-    upload_row         JSONB,
-    classification     JSONB,
-    status             VARCHAR(40) NOT NULL,
-    error_message      TEXT,
-    created_at         TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS classification_agent_memory (
-    id                 SERIAL PRIMARY KEY,
-    agent_name         VARCHAR(120) NOT NULL DEFAULT 'classification_agent',
-    memory_key         VARCHAR(255),
-    sku                VARCHAR(200),
-    batch_id           INTEGER REFERENCES classification_upload_batches(id) ON DELETE SET NULL,
-    input_payload      JSONB,
-    output_payload     JSONB,
-    decision_summary   TEXT,
-    created_at         TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS agent_upload_batches (
-    id                 SERIAL PRIMARY KEY,
-    agent_name         VARCHAR(80) NOT NULL,
-    file_name          VARCHAR(255) NOT NULL,
-    uploaded_by        INTEGER REFERENCES users(id) ON DELETE SET NULL,
-    total_records      INTEGER NOT NULL DEFAULT 0,
-    processed_records  INTEGER NOT NULL DEFAULT 0,
-    failed_records     INTEGER NOT NULL DEFAULT 0,
-    status             VARCHAR(40) NOT NULL DEFAULT 'processing',
-    file_details       JSONB,
-    summary            JSONB,
-    started_at         TIMESTAMP DEFAULT NOW(),
-    completed_at       TIMESTAMP,
-    created_at         TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS agent_upload_items (
-    id                 SERIAL PRIMARY KEY,
-    batch_id           INTEGER NOT NULL REFERENCES agent_upload_batches(id) ON DELETE CASCADE,
-    row_number         INTEGER NOT NULL,
-    sku                VARCHAR(200),
-    item_name          TEXT,
-    input_payload      JSONB,
-    output_payload     JSONB,
-    recommendation     TEXT,
-    status             VARCHAR(40) NOT NULL,
-    error_message      TEXT,
-    processed_at       TIMESTAMP DEFAULT NOW(),
-    created_at         TIMESTAMP DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS agent_memory (
-    id                 SERIAL PRIMARY KEY,
-    agent_name         VARCHAR(80) NOT NULL,
-    memory_key         VARCHAR(255),
-    sku                VARCHAR(200),
-    batch_id           INTEGER REFERENCES agent_upload_batches(id) ON DELETE SET NULL,
-    row_number         INTEGER,
-    input_payload      JSONB,
-    output_payload     JSONB,
-    decision_summary   TEXT,
-    created_at         TIMESTAMP DEFAULT NOW()
-);
-
-ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(40);
-ALTER TABLE users ADD COLUMN IF NOT EXISTS designation VARCHAR(120) NOT NULL DEFAULT 'Operator';
-ALTER TABLE users ADD COLUMN IF NOT EXISTS company_name VARCHAR(160) NOT NULL DEFAULT '';
-ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_preferences JSONB NOT NULL DEFAULT '{}'::jsonb;
-ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(40) NOT NULL DEFAULT 'user';
-ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
-ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT NOW();
-
-CREATE INDEX IF NOT EXISTS idx_user_permissions_user_id ON user_permissions(user_id);
-CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_classification_upload_batches_created_at ON classification_upload_batches(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_classification_upload_items_batch_id ON classification_upload_items(batch_id);
-CREATE INDEX IF NOT EXISTS idx_classification_agent_memory_batch_id ON classification_agent_memory(batch_id);
-CREATE INDEX IF NOT EXISTS idx_classification_agent_memory_sku ON classification_agent_memory(sku);
-CREATE INDEX IF NOT EXISTS idx_agent_upload_batches_agent_created ON agent_upload_batches(agent_name, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_agent_upload_items_batch_id ON agent_upload_items(batch_id);
-CREATE INDEX IF NOT EXISTS idx_agent_memory_agent_created ON agent_memory(agent_name, created_at DESC);
-"""
-
 
 @app.on_event("startup")
 def startup_event() -> None:
     try:
         db.init_db()
-        run_query(_CREATE_TABLES_SQL, fetch=False)
-        run_query(agent_hub.CREATE_TABLES_SQL, fetch=False)
+        applied = db.run_migrations()
+        if applied:
+            logger.info("Database migrations applied: %s", ", ".join(applied))
     except DatabaseUnavailableError as exc:
         logger.warning("Starting API without database connectivity: %s", exc)
 
@@ -860,6 +736,40 @@ class ResponsibilityRequest(BaseModel):
     division: str = ""
 
 
+_LEAD_STATUS_OPTIONS = {"New", "Qualified", "Negotiation", "Closed Won", "Closed Lost"}
+
+
+class LeadCreateRequest(BaseModel):
+    lead_id: str
+    source: str
+    amount: str = ""
+    status: str
+
+    @field_validator("lead_id")
+    @classmethod
+    def validate_lead_id(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("lead_id is required")
+        return normalized
+
+    @field_validator("source")
+    @classmethod
+    def validate_source(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("source is required")
+        return normalized
+
+    @field_validator("status")
+    @classmethod
+    def validate_status(cls, value: str) -> str:
+        normalized = value.strip()
+        if normalized not in _LEAD_STATUS_OPTIONS:
+            raise ValueError(f"status must be one of: {', '.join(sorted(_LEAD_STATUS_OPTIONS))}")
+        return normalized
+
+
 class AdminSettingUpdateRequest(BaseModel):
     key: str
     value: Any
@@ -1061,6 +971,17 @@ class UserUpdateRequest(BaseModel):
         return value
 
 
+class UserPasswordResetRequest(BaseModel):
+    password: str
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        if len(value) < 8:
+            raise ValueError("Password must be at least 8 characters")
+        return value
+
+
 # ── Agent endpoints ──────────────────────────────────────────────────────────
 
 @app.post("/api/register")
@@ -1071,8 +992,17 @@ def register() -> dict[str, Any]:
 @app.post("/api/login")
 def login(body: LoginRequest) -> dict[str, Any]:
     user = _find_user_by_email(body.email)
-    if not user or not _verify_password(body.password, str(user.get("password_hash", ""))):
+    stored_hash = str(user.get("password_hash", "")) if user else ""
+    if not user or not _verify_password(body.password, stored_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    if not _is_bcrypt_hash(stored_hash):
+        # Transparently upgrade a legacy plaintext password to bcrypt now that we know it's correct.
+        run_query(
+            "UPDATE users SET password_hash = %s WHERE id = %s",
+            [_hash_password(body.password), user["id"]],
+            fetch=False,
+        )
 
     token = _create_access_token(user)
     return {
@@ -1155,7 +1085,7 @@ def chat(body: ChatRequest, authorization: Optional[str] = Header(default=None))
         raise HTTPException(status_code=400, detail="messages array is required")
     division = _agent_division(user, body.division)
     try:
-        result = run_orchestrator(body.messages)
+        result = run_orchestrator(body.messages, requesting_user=user)
         _log_agent(user, "assistant", division, "assistant.chat", related_type="conversation")
         return {**result, "division": division}
     except Exception as exc:
@@ -1641,6 +1571,7 @@ def process_agent_upload(
                 classification = classify_inventory_record(normalized)
                 strategy_result = generate_strategy(classification)
                 execution_result = generate_execution_plan(classification, strategy_result)
+                save_learning_event(classification, strategy_result, execution_result)
                 output_payload = {
                     "classification": classification,
                     "strategy": strategy_result,
@@ -1677,7 +1608,10 @@ def process_agent_upload(
             else:
                 prompt = _assistant_upload_prompt(raw_row, normalized)
                 prompt_with_context = f"{prompt}\n\nUploaded Row Data:\n{json.dumps(raw_row, default=str)}"
-                assistant_result = run_orchestrator([{"role": "user", "content": prompt_with_context}])
+                assistant_result = run_orchestrator(
+                    [{"role": "user", "content": prompt_with_context}],
+                    requesting_user=user,
+                )
                 output_payload = {
                     "prompt": prompt,
                     "assistant": assistant_result,
@@ -2043,16 +1977,20 @@ def get_classification_upload(batch_id: int, authorization: Optional[str] = Head
 
 @app.post("/api/classify/brand")
 def classify_brand(body: BrandClassifyRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    _require_permission(authorization, "classification_agent", "add")
+    user, division_where, division_params = _require_scoped(authorization, "classification_agent", "add", "subsidiary")
     brand = body.brand.strip()
     if not brand:
         raise HTTPException(status_code=400, detail="brand is required")
     try:
-        where_clause = ""
+        conditions: list[str] = []
         params: list[Any] = []
+        if division_where:
+            conditions.append(division_where)
+            params.extend(division_params)
         if brand.lower() != "all":
-            where_clause = "WHERE LOWER(COALESCE(agency_brand, '')) = LOWER(%s)"
+            conditions.append("LOWER(COALESCE(agency_brand, '')) = LOWER(%s)")
             params.append(brand)
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         rows = _fetch_inventory_rows(where_clause, params)
         classified_rows = _classify_inventory_rows(rows)
         summary = _build_classification_summary(classified_rows)
@@ -2072,16 +2010,21 @@ def classify_brand(body: BrandClassifyRequest, authorization: Optional[str] = He
 @app.post("/api/classify/subsidiary")
 @app.post("/api/classify/division")
 def classify_subsidiary(body: SubsidiaryClassifyRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    _require_permission(authorization, "classification_agent", "add")
+    user, division_where, division_params = _require_scoped(authorization, "classification_agent", "add", "subsidiary")
     subsidiary = body.subsidiary.strip()
     if not subsidiary:
         raise HTTPException(status_code=400, detail="subsidiary is required")
     try:
-        where_clause = ""
+        conditions: list[str] = []
         params: list[Any] = []
         if subsidiary.lower() != "all":
-            where_clause = "WHERE LOWER(COALESCE(subsidiary, '')) = LOWER(%s)"
+            _assert_division_access(user, subsidiary)
+            conditions.append("LOWER(COALESCE(subsidiary, '')) = LOWER(%s)")
             params.append(subsidiary)
+        elif division_where:
+            conditions.append(division_where)
+            params.extend(division_params)
+        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         rows = _fetch_inventory_rows(where_clause, params)
         classified_rows = _classify_inventory_rows(rows)
         summary = _build_classification_summary(classified_rows)
@@ -2117,6 +2060,8 @@ def strategy(body: StrategyRequest, authorization: Optional[str] = Header(defaul
             details={"strategy": result.get("strategy")},
         )
         return {**result, "division": division, "saved_record": saved_record}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2144,6 +2089,8 @@ def pricing_recommendation(body: StrategyRequest, authorization: Optional[str] =
             "pricing_recommendation": result.get("pricing_recommendation") or {},
             "strategy": result,
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2190,6 +2137,7 @@ def execute(body: ExecuteRequest, authorization: Optional[str] = Header(default=
     division = _agent_division(user, body.division, body.classification, body.strategy)
     try:
         result = generate_execution_plan(body.classification, body.strategy)
+        save_learning_event(body.classification, body.strategy, result)
         _log_agent(
             user,
             "execution",
@@ -2199,6 +2147,8 @@ def execute(body: ExecuteRequest, authorization: Optional[str] = Header(default=
             related_id=body.classification.get("sku"),
         )
         return {**result, "division": division}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2219,6 +2169,8 @@ def responsibilities(body: ResponsibilityRequest, authorization: Optional[str] =
         division = _agent_division(user, body.division, result, result.get("classification"))
         _log_agent(user, "responsibilities", division, "responsibilities.bundle", related_type="sku", related_id=body.sku)
         return {**result, "division": division}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2239,6 +2191,8 @@ def marketplace_recommendation(body: ResponsibilityRequest, authorization: Optio
         division = _agent_division(user, body.division, result, result.get("classification"))
         _log_agent(user, "marketplace", division, "marketplace.recommend", related_type="sku", related_id=body.sku)
         return {**result, "division": division}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2375,6 +2329,35 @@ def update_user(user_id: int, body: UserUpdateRequest, authorization: Optional[s
     return {"user": user}
 
 
+@app.put("/api/users/{user_id}/password")
+def reset_user_password(
+    user_id: int,
+    body: UserPasswordResetRequest,
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    """Password-only reset, independent of UserUpdateRequest's full-profile validation
+    (name/phone/designation/etc.) so a legacy row with incomplete data can still have its
+    password reset."""
+    admin_user = _require_admin(authorization)
+    existing = _find_user_by_id(user_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    run_query(
+        "UPDATE users SET password_hash = %s, updated_at = NOW() WHERE id = %s",
+        [_hash_password(body.password), user_id],
+        fetch=False,
+    )
+    _log_activity(
+        action="user.password_reset",
+        actor_user_id=int(admin_user.get("id") or 0),
+        target_type="user",
+        target_id=str(user_id),
+        details={"email": existing.get("email")},
+    )
+    return {"success": True}
+
+
 @app.delete("/api/users/{user_id}")
 def delete_user(user_id: int, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     admin_user = _require_admin(authorization)
@@ -2394,36 +2377,6 @@ def delete_user(user_id: int, authorization: Optional[str] = Header(default=None
         details={"email": existing.get("email")},
     )
     return {"deleted": True, "user_id": user_id}
-
-
-@app.get("/api/users/{user_id}/password")
-def get_user_password(user_id: int, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    admin_user = _require_admin(authorization)
-    rows = run_query(
-        """
-        SELECT id, email, password_hash
-        FROM users
-        WHERE id = %s
-        LIMIT 1
-        """,
-        [user_id],
-    )
-    if not rows:
-        raise HTTPException(status_code=404, detail="User not found")
-    record = rows[0]
-    _log_activity(
-        action="user.password_viewed",
-        actor_user_id=int(admin_user.get("id") or 0),
-        target_type="user",
-        target_id=str(record.get("id")),
-        details={"email": record.get("email")},
-    )
-    return {
-        "user_id": record.get("id"),
-        "email": record.get("email"),
-        "password": record.get("password_hash"),
-        "password_type": "plain_text",
-    }
 
 
 @app.get("/api/admin/overview")
@@ -2675,19 +2628,28 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
       - sku_classification  (MIRF flags, Dead Stock, high priority scores, recent activity)
     """
     try:
-        _require_permission(authorization, "notifications", "view")
+        user = _require_permission(authorization, "notifications", "view")
+        # sku_classification has no subsidiary/division column of its own, so division
+        # scoping for it is applied via a join back to inventory_data on the SKU.
+        joined_where, joined_params = agent_hub.division_row_filter(user, "inv.subsidiary")
+        joined_and = f" AND {joined_where}" if joined_where else ""
+        direct_where, direct_params = agent_hub.division_row_filter(user, "subsidiary")
+        direct_and = f" AND {direct_where}" if direct_where else ""
+
         notifications: list[dict[str, Any]] = []
         nid = 1
 
         # 1. MIRF-flagged SKUs (stock cover = 0, no inbound PO)
         mirf_rows = run_query(
-            """
-            SELECT sku, classification, priority_score, classified_at
-            FROM sku_classification
-            WHERE metadata->>'mirf_flag' = 'true'
-            ORDER BY classified_at DESC
+            f"""
+            SELECT sc.sku, sc.classification, sc.priority_score, sc.classified_at
+            FROM sku_classification sc
+            LEFT JOIN inventory_data inv ON inv.item = sc.sku
+            WHERE sc.metadata->>'mirf_flag' = 'true'{joined_and}
+            ORDER BY sc.classified_at DESC
             LIMIT 10
-            """
+            """,
+            joined_params,
         ) or []
         for r in mirf_rows:
             notifications.append({
@@ -2703,14 +2665,16 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
 
         # 2. Dead Stock SKUs classified in the last 30 days
         dead_rows = run_query(
-            """
-            SELECT sku, priority_score, classified_at
-            FROM sku_classification
-            WHERE classification ILIKE '%dead%'
-              AND classified_at >= NOW() - INTERVAL '30 days'
-            ORDER BY priority_score DESC NULLS LAST
+            f"""
+            SELECT sc.sku, sc.priority_score, sc.classified_at
+            FROM sku_classification sc
+            LEFT JOIN inventory_data inv ON inv.item = sc.sku
+            WHERE sc.classification ILIKE '%%dead%%'
+              AND sc.classified_at >= NOW() - INTERVAL '30 days'{joined_and}
+            ORDER BY sc.priority_score DESC NULLS LAST
             LIMIT 10
-            """
+            """,
+            joined_params,
         ) or []
         for r in dead_rows:
             notifications.append({
@@ -2726,13 +2690,15 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
 
         # 3. High priority score SKUs (≥ 75) not yet actioned
         high_priority = run_query(
-            """
-            SELECT sku, classification, priority_score, classified_at
-            FROM sku_classification
-            WHERE priority_score >= 75
-            ORDER BY priority_score DESC
+            f"""
+            SELECT sc.sku, sc.classification, sc.priority_score, sc.classified_at
+            FROM sku_classification sc
+            LEFT JOIN inventory_data inv ON inv.item = sc.sku
+            WHERE sc.priority_score >= 75{joined_and}
+            ORDER BY sc.priority_score DESC
             LIMIT 8
-            """
+            """,
+            joined_params,
         ) or []
         for r in high_priority:
             notifications.append({
@@ -2748,14 +2714,15 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
 
         # 4. Zero on-hand inventory items (live stock)
         zero_stock = run_query(
-            """
+            f"""
             SELECT item, display_name, subsidiary, total_cost
             FROM inventory_data
             WHERE CAST(REGEXP_REPLACE(COALESCE(sum_on_hand::text,'0'),'[^0-9.]','','g') AS NUMERIC) = 0
-              AND CAST(REGEXP_REPLACE(COALESCE(total_cost::text,'0'),'[^0-9.]','','g') AS NUMERIC) > 0
+              AND CAST(REGEXP_REPLACE(COALESCE(total_cost::text,'0'),'[^0-9.]','','g') AS NUMERIC) > 0{direct_and}
             ORDER BY CAST(REGEXP_REPLACE(COALESCE(total_cost::text,'0'),'[^0-9.]','','g') AS NUMERIC) DESC
             LIMIT 5
-            """
+            """,
+            direct_params,
         ) or []
         for r in zero_stock:
             notifications.append({
@@ -2771,14 +2738,15 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
 
         # 5. Low stock items (< 10 units) — top 5 by value
         low_stock = run_query(
-            """
+            f"""
             SELECT item, display_name, sum_on_hand, subsidiary
             FROM inventory_data
             WHERE CAST(REGEXP_REPLACE(COALESCE(sum_on_hand::text,'0'),'[^0-9.]','','g') AS NUMERIC) > 0
-              AND CAST(REGEXP_REPLACE(COALESCE(sum_on_hand::text,'0'),'[^0-9.]','','g') AS NUMERIC) < 10
+              AND CAST(REGEXP_REPLACE(COALESCE(sum_on_hand::text,'0'),'[^0-9.]','','g') AS NUMERIC) < 10{direct_and}
             ORDER BY CAST(REGEXP_REPLACE(COALESCE(total_cost::text,'0'),'[^0-9.]','','g') AS NUMERIC) DESC
             LIMIT 5
-            """
+            """,
+            direct_params,
         ) or []
         for r in low_stock:
             notifications.append({
@@ -2794,13 +2762,15 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
 
         # 6. Recent classification activity (last 7 days)
         recent = run_query(
-            """
-            SELECT sku, classification, classified_at
-            FROM sku_classification
-            WHERE classified_at >= NOW() - INTERVAL '7 days'
-            ORDER BY classified_at DESC
+            f"""
+            SELECT sc.sku, sc.classification, sc.classified_at
+            FROM sku_classification sc
+            LEFT JOIN inventory_data inv ON inv.item = sc.sku
+            WHERE sc.classified_at >= NOW() - INTERVAL '7 days'{joined_and}
+            ORDER BY sc.classified_at DESC
             LIMIT 5
-            """
+            """,
+            joined_params,
         ) or []
         for r in recent:
             notifications.append({
@@ -2815,6 +2785,8 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
             nid += 1
 
         return notifications
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2830,10 +2802,13 @@ def get_inventory(
     authorization: Optional[str] = Header(default=None),
 ) -> dict[str, Any]:
     try:
-        _require_permission(authorization, "inventory", "view")
+        _, division_where, division_params = _require_scoped(authorization, "inventory", "view", "subsidiary")
         offset = (page - 1) * limit
         conditions: list[str] = []
         params: list[Any] = []
+        if division_where:
+            conditions.append(division_where)
+            params.extend(division_params)
         if search:
             conditions.append("(display_name ILIKE %s OR item ILIKE %s OR location ILIKE %s OR inventory_number ILIKE %s)")
             sv = f"%{search}%"
@@ -2845,6 +2820,8 @@ def get_inventory(
         total = int(run_query(f"SELECT COUNT(*) AS count FROM inventory_data{where}", params)[0]["count"])
         rows = run_query(f"SELECT * FROM inventory_data{where} ORDER BY item ASC LIMIT %s OFFSET %s", [*params, limit, offset])
         return {"data": rows, "total": total, "page": page, "totalPages": (total + limit - 1) // limit}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2852,8 +2829,19 @@ def get_inventory(
 @app.get("/api/inventory/subsidiaries")
 def get_subsidiaries(authorization: Optional[str] = Header(default=None)) -> list[str]:
     try:
-        _require_permission(authorization, "inventory", "view")
-        return [r["subsidiary"] for r in run_query("SELECT DISTINCT subsidiary FROM inventory_data WHERE subsidiary IS NOT NULL AND subsidiary <> '' ORDER BY subsidiary ASC")]
+        _, division_where, division_params = _require_scoped(authorization, "inventory", "view", "subsidiary")
+        where = " AND subsidiary IS NOT NULL AND subsidiary <> ''"
+        if division_where:
+            where = f" AND {division_where}{where}"
+        return [
+            r["subsidiary"]
+            for r in run_query(
+                f"SELECT DISTINCT subsidiary FROM inventory_data WHERE 1=1{where} ORDER BY subsidiary ASC",
+                division_params,
+            )
+        ]
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2863,9 +2851,11 @@ def export_inventory(subsidiary: str = "", authorization: Optional[str] = Header
     if not subsidiary:
         raise HTTPException(status_code=400, detail="subsidiary query param is required")
     try:
-        _require_permission(authorization, "inventory", "export")
+        _require_division_access(authorization, "inventory", "export", subsidiary)
         rows = run_query("SELECT * FROM inventory_data WHERE subsidiary = %s ORDER BY item ASC", [subsidiary])
         return {"data": rows, "total": len(rows)}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2873,13 +2863,16 @@ def export_inventory(subsidiary: str = "", authorization: Optional[str] = Header
 @app.post("/api/inventory")
 def add_inventory(body: dict[str, Any], authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     try:
-        _require_permission(authorization, "inventory", "add")
+        subsidiary = str(body.get("subsidiary") or "").strip()
+        _require_division_access(authorization, "inventory", "add", subsidiary)
         keys = ["location", "agency_brand", "item", "display_name", "primary_units_type", "primary_stock_unit", "status", "sum_on_hand", "avg_cost", "total_cost", "subsidiary", "product_category", "product_segment", "inventory_number"]
         rows = run_query(
             "INSERT INTO inventory_data (location, agency_brand, item, display_name, primary_units_type, primary_stock_unit, status, sum_on_hand, avg_cost, total_cost, subsidiary, product_category, product_segment, inventory_number) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
             [body.get(k) for k in keys],
         )
         return rows[0]
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2887,20 +2880,31 @@ def add_inventory(body: dict[str, Any], authorization: Optional[str] = Header(de
 @app.delete("/api/inventory/{item}")
 def delete_inventory(item: str, authorization: Optional[str] = Header(default=None)) -> dict[str, str]:
     try:
-        _require_permission(authorization, "inventory", "delete")
+        user = _require_permission(authorization, "inventory", "delete")
+        existing = run_query("SELECT subsidiary FROM inventory_data WHERE item = %s LIMIT 1", [item])
+        if existing:
+            _assert_division_access(user, existing[0].get("subsidiary") or "", "Not authorized for this item's division")
         run_query("DELETE FROM inventory_data WHERE item = %s", [item], fetch=False)
         return {"message": "Record was deleted"}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 # ── Suppliers & Customers ─────────────────────────────────────────────────────
+# NOTE: supplier_data/customer_data have no division/subsidiary column in the live
+# schema, so — unlike inventory/sales/leads below — these two endpoints can only be
+# permission-gated, not division-scoped. This is a known, documented limitation
+# (see the production-readiness report), not an oversight.
 
 @app.get("/api/suppliers")
 def get_suppliers(authorization: Optional[str] = Header(default=None)) -> list[dict[str, Any]]:
     try:
         _require_permission(authorization, "suppliers", "view")
         return run_query("SELECT * FROM supplier_data ORDER BY supplier_name ASC")
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2914,6 +2918,8 @@ def add_supplier(body: dict[str, Any], authorization: Optional[str] = Header(def
             [body.get("supplier_name"), body.get("supplier_email"), body.get("supplier_phone")],
         )
         return rows[0]
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2923,6 +2929,8 @@ def get_customers(authorization: Optional[str] = Header(default=None)) -> list[d
     try:
         _require_permission(authorization, "customers", "view")
         return run_query("SELECT * FROM customer_data ORDER BY customer_name ASC")
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2946,8 +2954,59 @@ def add_customer(body: dict[str, Any], authorization: Optional[str] = Header(def
             ],
         )
         return rows[0]
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/leads")
+def create_lead(body: LeadCreateRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    user = _require_permission(authorization, "leads", "add")
+    try:
+        rows = run_query(
+            """
+            INSERT INTO leads_data (lead_id, source, amount, status, created_by)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING id, lead_id, source, amount, status, created_by, created_at, updated_at
+            """,
+            [body.lead_id, body.source, body.amount, body.status, int(user.get("id") or 0) or None],
+        )
+        _log_activity(
+            action="lead.created",
+            actor_user_id=int(user.get("id") or 0),
+            target_type="lead",
+            target_id=body.lead_id,
+            details={"source": body.source, "status": body.status},
+        )
+        return {"lead": rows[0]}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if "leads_data_lead_id_key" in str(exc):
+            raise HTTPException(status_code=409, detail=f"Lead ID '{body.lead_id}' already exists") from exc
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/leads/opportunities")
+def list_lead_opportunities(
+    limit: int = Query(50, ge=1, le=200),
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    """Opportunity records created via POST /api/leads (leads_data) — a different,
+    smaller table than the bulk-imported prospect directory served by GET /api/leads
+    (tpc_leads)."""
+    _require_permission(authorization, "leads", "view")
+    rows = run_query(
+        """
+        SELECT id, lead_id, source, amount, status, created_by, created_at, updated_at
+        FROM leads_data
+        ORDER BY created_at DESC
+        LIMIT %s
+        """,
+        [limit],
+    )
+    return {"leads": rows}
 
 
 @app.get("/api/leads")
@@ -3028,6 +3087,8 @@ def get_leads(
             [*params, limit, offset],
         )
         return {"data": rows, "total": total, "page": page, "totalPages": (total + limit - 1) // limit}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3062,6 +3123,8 @@ def get_lead_filter_options(authorization: Optional[str] = Header(default=None))
             "product_categories": [row["value"] for row in categories],
             "business_types": [row["value"] for row in business_types],
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3087,9 +3150,7 @@ def _next_lead_id() -> int:
 @app.post("/api/leads/upload")
 def upload_leads(body: dict[str, Any], authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     try:
-        user = _get_user_from_auth_header(authorization)
-        if not (_user_has_permission(user, "leads", "add") or _user_has_permission(user, "leads", "view")):
-            raise HTTPException(status_code=403, detail="Missing permission: leads.add")
+        user = _require_permission(authorization, "leads", "add")
         records = body.get("records") or []
         if not isinstance(records, list):
             raise HTTPException(status_code=400, detail="records must be an array")
@@ -3202,9 +3263,17 @@ def upload_leads(body: dict[str, Any], authorization: Optional[str] = Header(def
 @app.get("/api/dashboard/subsidiary-onhand")
 def get_subsidiary_onhand(authorization: Optional[str] = Header(default=None)) -> list[dict[str, Any]]:
     try:
-        _require_permission(authorization, "dashboard", "view")
-        rows = run_query("SELECT subsidiary, SUM(CAST(REGEXP_REPLACE(COALESCE(sum_on_hand::text,'0'),'[^0-9.]','','g') AS NUMERIC)) AS total_on_hand FROM inventory_data WHERE subsidiary IS NOT NULL AND subsidiary <> '' GROUP BY subsidiary ORDER BY total_on_hand DESC")
+        _, division_where, division_params = _require_scoped(authorization, "dashboard", "view", "subsidiary")
+        where = " AND subsidiary IS NOT NULL AND subsidiary <> ''"
+        if division_where:
+            where = f" AND {division_where}{where}"
+        rows = run_query(
+            f"SELECT subsidiary, SUM(CAST(REGEXP_REPLACE(COALESCE(sum_on_hand::text,'0'),'[^0-9.]','','g') AS NUMERIC)) AS total_on_hand FROM inventory_data WHERE 1=1{where} GROUP BY subsidiary ORDER BY total_on_hand DESC",
+            division_params,
+        )
         return [{"subsidiary": r["subsidiary"], "total_on_hand": float(r["total_on_hand"] or 0)} for r in rows]
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3212,14 +3281,18 @@ def get_subsidiary_onhand(authorization: Optional[str] = Header(default=None)) -
 @app.get("/api/dashboard-stats")
 def get_dashboard_stats(authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     try:
-        _require_permission(authorization, "dashboard", "view")
-        tv   = run_query("SELECT SUM(CAST(REGEXP_REPLACE(total_cost,'[^0-9.]','','g') AS NUMERIC)) AS total FROM inventory_data")[0]["total"]
-        tu   = run_query("SELECT SUM(CAST(REGEXP_REPLACE(sum_on_hand,'[^0-9.]','','g') AS NUMERIC)) AS total FROM inventory_data")[0]["total"]
-        loc  = run_query("SELECT COUNT(DISTINCT location) AS count FROM inventory_data")[0]["count"]
-        ls   = run_query("SELECT COUNT(*) AS count FROM inventory_data WHERE CAST(REGEXP_REPLACE(sum_on_hand,'[^0-9.]','','g') AS NUMERIC) < 10")[0]["count"]
-        tvi  = run_query("SELECT item, display_name, inventory_number, location, CAST(REGEXP_REPLACE(total_cost,'[^0-9.]','','g') AS NUMERIC) AS val FROM inventory_data ORDER BY val DESC NULLS LAST LIMIT 5")
-        tqi  = run_query("SELECT item, display_name, primary_units_type, agency_brand, CAST(REGEXP_REPLACE(sum_on_hand,'[^0-9.]','','g') AS NUMERIC) AS qty FROM inventory_data ORDER BY qty DESC NULLS LAST LIMIT 5")
+        _, division_where, division_params = _require_scoped(authorization, "dashboard", "view", "subsidiary")
+        where = f" WHERE {division_where}" if division_where else ""
+        and_where = f" AND {division_where}" if division_where else ""
+        tv   = run_query(f"SELECT SUM(CAST(REGEXP_REPLACE(total_cost,'[^0-9.]','','g') AS NUMERIC)) AS total FROM inventory_data{where}", division_params)[0]["total"]
+        tu   = run_query(f"SELECT SUM(CAST(REGEXP_REPLACE(sum_on_hand,'[^0-9.]','','g') AS NUMERIC)) AS total FROM inventory_data{where}", division_params)[0]["total"]
+        loc  = run_query(f"SELECT COUNT(DISTINCT location) AS count FROM inventory_data{where}", division_params)[0]["count"]
+        ls   = run_query(f"SELECT COUNT(*) AS count FROM inventory_data WHERE CAST(REGEXP_REPLACE(sum_on_hand,'[^0-9.]','','g') AS NUMERIC) < 10{and_where}", division_params)[0]["count"]
+        tvi  = run_query(f"SELECT item, display_name, inventory_number, location, CAST(REGEXP_REPLACE(total_cost,'[^0-9.]','','g') AS NUMERIC) AS val FROM inventory_data{where} ORDER BY val DESC NULLS LAST LIMIT 5", division_params)
+        tqi  = run_query(f"SELECT item, display_name, primary_units_type, agency_brand, CAST(REGEXP_REPLACE(sum_on_hand,'[^0-9.]','','g') AS NUMERIC) AS qty FROM inventory_data{where} ORDER BY qty DESC NULLS LAST LIMIT 5", division_params)
         return {"totalValue": float(tv or 0), "totalUnits": float(tu or 0), "activeLocations": int(loc or 0), "lowStockAlerts": int(ls or 0), "topValueItems": tvi, "topQuantities": tqi}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3227,11 +3300,14 @@ def get_dashboard_stats(authorization: Optional[str] = Header(default=None)) -> 
 @app.get("/api/dashboard/filter-options")
 def get_filter_options(authorization: Optional[str] = Header(default=None)) -> dict[str, list[str]]:
     try:
-        _require_permission(authorization, "dashboard", "view")
-        cats   = run_query("SELECT DISTINCT product_category AS val FROM inventory_data WHERE product_category IS NOT NULL AND product_category <> '' ORDER BY val ASC")
-        brands = run_query("SELECT DISTINCT agency_brand AS val FROM inventory_data WHERE agency_brand IS NOT NULL AND agency_brand <> '' ORDER BY val ASC")
-        subs   = run_query("SELECT DISTINCT subsidiary AS val FROM inventory_data WHERE subsidiary IS NOT NULL AND subsidiary <> '' ORDER BY val ASC")
+        _, division_where, division_params = _require_scoped(authorization, "dashboard", "view", "subsidiary")
+        and_where = f" AND {division_where}" if division_where else ""
+        cats   = run_query(f"SELECT DISTINCT product_category AS val FROM inventory_data WHERE product_category IS NOT NULL AND product_category <> ''{and_where} ORDER BY val ASC", division_params)
+        brands = run_query(f"SELECT DISTINCT agency_brand AS val FROM inventory_data WHERE agency_brand IS NOT NULL AND agency_brand <> ''{and_where} ORDER BY val ASC", division_params)
+        subs   = run_query(f"SELECT DISTINCT subsidiary AS val FROM inventory_data WHERE subsidiary IS NOT NULL AND subsidiary <> ''{and_where} ORDER BY val ASC", division_params)
         return {"categories": [r["val"] for r in cats], "brands": [r["val"] for r in brands], "subsidiaries": [r["val"] for r in subs]}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3240,26 +3316,31 @@ def get_filter_options(authorization: Optional[str] = Header(default=None)) -> d
 def get_breakdown(categories: Optional[str] = None, brands: Optional[str] = None, subsidiaries: Optional[str] = None, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     n = "CAST(REGEXP_REPLACE(COALESCE(total_cost::text,'0'),'[^0-9.]','','g') AS NUMERIC)"
     u = "CAST(REGEXP_REPLACE(COALESCE(sum_on_hand::text,'0'),'[^0-9.]','','g') AS NUMERIC)"
-    conds: list[str] = []
-    params: list[Any] = []
-    if categories:
-        v = [x for x in categories.split(",") if x]
-        if v: conds.append("product_category = ANY(%s)"); params.append(v)
-    if brands:
-        v = [x for x in brands.split(",") if x]
-        if v: conds.append("agency_brand = ANY(%s)"); params.append(v)
-    if subsidiaries:
-        v = [x for x in subsidiaries.split(",") if x]
-        if v: conds.append("subsidiary = ANY(%s)"); params.append(v)
-    where = f"WHERE {' AND '.join(conds)}" if conds else ""
     try:
-        _require_permission(authorization, "dashboard", "view")
+        _, division_where, division_params = _require_scoped(authorization, "dashboard", "view", "subsidiary")
+        conds: list[str] = []
+        params: list[Any] = []
+        if division_where:
+            conds.append(division_where)
+            params.extend(division_params)
+        if categories:
+            v = [x for x in categories.split(",") if x]
+            if v: conds.append("product_category = ANY(%s)"); params.append(v)
+        if brands:
+            v = [x for x in brands.split(",") if x]
+            if v: conds.append("agency_brand = ANY(%s)"); params.append(v)
+        if subsidiaries:
+            v = [x for x in subsidiaries.split(",") if x]
+            if v: conds.append("subsidiary = ANY(%s)"); params.append(v)
+        where = f"WHERE {' AND '.join(conds)}" if conds else ""
         bc  = run_query(f"SELECT product_category AS label, SUM({n}) AS total_value, SUM({u}) AS total_units FROM inventory_data {where} GROUP BY product_category ORDER BY total_value DESC NULLS LAST LIMIT 15", params)
         bb  = run_query(f"SELECT agency_brand AS label, SUM({n}) AS total_value, SUM({u}) AS total_units FROM inventory_data {where} GROUP BY agency_brand ORDER BY total_value DESC NULLS LAST LIMIT 15", params)
         bs  = run_query(f"SELECT subsidiary AS label, SUM({n}) AS total_value, SUM({u}) AS total_units FROM inventory_data {where} GROUP BY subsidiary ORDER BY total_value DESC NULLS LAST", params)
         tot = run_query(f"SELECT SUM({n}) AS total_value, SUM({u}) AS total_units, COUNT(*) AS total_items FROM inventory_data {where}", params)[0]
         def fmt(rows): return [{"label": r.get("label") or "Unknown", "total_value": float(r.get("total_value") or 0), "total_units": float(r.get("total_units") or 0)} for r in rows]
         return {"byCategory": fmt(bc), "byBrand": fmt(bb), "bySubsidiary": fmt(bs), "totalValue": float(tot.get("total_value") or 0), "totalUnits": float(tot.get("total_units") or 0), "totalItems": int(tot.get("total_items") or 0)}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3314,6 +3395,13 @@ def _clean_brand(raw: str) -> str:
     return _BRAND_FIXES.get(cleaned.upper(), cleaned)
 
 
+# NOTE: sales_data.division is a product/business-segment code (e.g. "S15-INDUSTRIAL-MRO"),
+# a completely different taxonomy from inventory_data.subsidiary (the company/legal-entity
+# names that user.divisions is built from — confirmed zero overlap between the two sets
+# against the live data). Filtering sales rows using the subsidiary-based division list
+# would silently return zero rows for every division-restricted user instead of their real
+# sales data, so sales access below is permission-gated only, same as suppliers/customers —
+# a documented limitation, not an oversight.
 def _sw(p: dict[str, Any]) -> tuple[str, list[Any]]:
     conds, vals = [], []
     if p.get("year"):       conds.append("RIGHT(sales_date, 4) = %s"); vals.append(p["year"])
@@ -3357,6 +3445,8 @@ def sales_filter_options(year: Optional[str] = None, month: Optional[str] = None
             "salespersons":[r["val"] for r in run_query(f"SELECT DISTINCT salesperson AS val FROM sales_data {s_where} AND salesperson IS NOT NULL AND salesperson <> '' ORDER BY val ASC" if s_where else "SELECT DISTINCT salesperson AS val FROM sales_data WHERE salesperson IS NOT NULL AND salesperson <> '' ORDER BY val ASC", s_vals)],
             "brands":      [r["val"] for r in run_query(f"SELECT DISTINCT brand AS val FROM sales_data {b_where} AND brand IS NOT NULL AND brand <> '' ORDER BY val ASC" if b_where else "SELECT DISTINCT brand AS val FROM sales_data WHERE brand IS NOT NULL AND brand <> '' ORDER BY val ASC", b_vals)],
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3370,6 +3460,8 @@ def sales_table(page: int = Query(1, ge=1), limit: int = Query(25, ge=1), year: 
         rows  = run_query(f"SELECT sales_date, sales_month, document_no, transaction_type, item, item_memo, qty, amount, salesperson, division, brand FROM sales_data {where} ORDER BY sales_date DESC, document_no ASC LIMIT %s OFFSET %s", [*vals, limit, offset])
         total = int(run_query(f"SELECT COUNT(*) AS count FROM sales_data {where}", vals)[0]["count"])
         return {"rows": rows, "total": total, "page": page, "limit": limit}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3381,6 +3473,8 @@ def sales_kpis(year: Optional[str] = None, month: Optional[str] = None, division
         where, vals = _sw({"year": year, "month": month, "division": division, "salesperson": salesperson, "brand": brand, "search": search})
         row = run_query(f"SELECT SUM({_SA}) AS total_amount, SUM({_SQ}) AS total_qty, COUNT(*) AS total_transactions, COUNT(DISTINCT document_no) AS unique_docs FROM sales_data {where}", vals)[0]
         return {"totalAmount": float(row.get("total_amount") or 0), "totalQty": float(row.get("total_qty") or 0), "totalTransactions": int(row.get("total_transactions") or 0), "uniqueDocs": int(row.get("unique_docs") or 0)}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3392,6 +3486,8 @@ def sales_monthly_trend(year: Optional[str] = None, month: Optional[str] = None,
         where, vals = _sw({"year": year, "month": month, "division": division, "salesperson": salesperson, "brand": brand, "search": search})
         rows = run_query(f"SELECT sales_month AS month, SUM({_SA}) AS amount, COUNT(*) AS transactions FROM sales_data {where} GROUP BY sales_month ORDER BY MIN(TO_DATE('01-' || sales_month, 'DD-Mon-YY')) ASC", vals)
         return [{"month": r["month"], "amount": float(r["amount"] or 0), "transactions": int(r["transactions"] or 0)} for r in rows]
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3420,6 +3516,8 @@ def sales_by_division(year: Optional[str] = None, month: Optional[str] = None, d
                 }
         result = sorted(merged.values(), key=lambda x: x["amount"], reverse=True)
         return result
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3440,6 +3538,8 @@ def sales_by_rep(year: Optional[str] = None, month: Optional[str] = None, divisi
             }
             for r in rows
         ]
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3460,6 +3560,8 @@ def sales_by_brand(year: Optional[str] = None, month: Optional[str] = None, divi
             }
             for r in rows
         ]
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -3471,6 +3573,8 @@ def sales_top_items(year: Optional[str] = None, month: Optional[str] = None, div
         where, vals = _sw({"year": year, "month": month, "division": division, "salesperson": salesperson, "brand": brand, "search": search})
         rows = run_query(f"SELECT item, item_memo, SUM({_SA}) AS amount, SUM({_SQ}) AS qty FROM sales_data {where} GROUP BY item, item_memo ORDER BY amount DESC LIMIT 10", vals)
         return [{"item": r.get("item") or r.get("item_memo") or "Unknown", "label": (r.get("item_memo") or r.get("item") or "Unknown")[:40], "amount": float(r.get("amount") or 0), "qty": float(r.get("qty") or 0)} for r in rows]
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
