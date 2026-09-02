@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -202,6 +203,35 @@ def extract_json(text: str) -> dict[str, Any]:
     if start == -1:
         raise ValueError(f"No JSON object found in LLM response: {text[:300]}")
     return json.loads(text[start:end])
+
+
+_NUMERIC_NOISE_RE = re.compile(r"[^0-9.eE+\-]")
+
+
+def parse_float(value: Any, default: float = 0.0) -> float:
+    """Coerce a raw value (often a TEXT-typed DB column like sum_on_hand/avg_cost/amount)
+    to float, tolerating thousands separators and currency symbols while preserving sign
+    and scientific notation. Mirrors safe_numeric() in server/migrations — keep the two in
+    sync. Replaces three previously-duplicated (and sign-stripping) _parse_float functions
+    that used to live in agents/classification.py, agents/strategy.py, and
+    agents/responsibilities.py.
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return default
+    cleaned = _NUMERIC_NOISE_RE.sub("", text)
+    if not cleaned or not re.search(r"[0-9]", cleaned):
+        return default
+    try:
+        return float(cleaned)
+    except ValueError:
+        return default
 
 
 def safe_pg_date_expr(column_name: str) -> str:

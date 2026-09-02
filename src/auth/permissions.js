@@ -3,8 +3,6 @@ export const ROLE_LABELS = {
   operator: 'Operator',
 };
 
-export const ROLE_PERMISSIONS = {};
-
 export const NAVIGATION_GROUPS = [
   {
     label: 'Main',
@@ -55,10 +53,6 @@ export const ROLE_DASHBOARD_COPY = {
     subtitle: 'Use the modules assigned to your account by Admin.',
   },
 };
-
-export function getRolePermissions(role) {
-  return ROLE_PERMISSIONS[role] || [];
-}
 
 export function hasFeatureAccess(user, feature) {
   if (!user || !feature) return false;

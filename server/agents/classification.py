@@ -4,14 +4,13 @@ Classifies every aged SKU across all five divisions (S01, S12, S15/S28, S24, S25
 into one of five tiers using deterministic Python rules.
 The LLM only generates a concise business reasoning explanation.
 """
-import re
 from datetime import date
 from typing import Any
 
 try:
-    from ..db import extract_json, get_llm_model, get_openai, run_query, safe_pg_date_expr
+    from ..db import extract_json, get_llm_model, get_openai, parse_float as _parse_float, run_query, safe_pg_date_expr
 except ImportError:
-    from db import extract_json, get_llm_model, get_openai, run_query, safe_pg_date_expr
+    from db import extract_json, get_llm_model, get_openai, parse_float as _parse_float, run_query, safe_pg_date_expr
 
 # ---------------------------------------------------------------------------
 # Configuration / thresholds (fallback values when DB data is unavailable)
@@ -21,14 +20,6 @@ _FAST_MOVING_VELOCITY_THRESHOLD = 10.0   # units/month
 _FAST_MOVING_STOCK_COVER_MAX    = 90     # days
 _HIGH_MARGIN_PCT_THRESHOLD      = 30.0   # gross margin %
 _SAFETY_STOCK_DEFAULT           = 5      # units fallback
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _parse_float(value: Any) -> float:
-    """Safely coerce a value to float, stripping non-numeric characters."""
-    return float(re.sub(r"[^0-9.]", "", str(value or "0")) or 0)
 
 
 def _age_bucket(age_days: int) -> str:
@@ -145,7 +136,7 @@ def _classify_inventory_item(item: dict[str, Any], *, exact_match_found: bool = 
         )
         SELECT
             COUNT(*) AS transaction_count,
-            SUM(COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(qty,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC) AS total_qty_sold,
+            SUM(COALESCE(safe_numeric(qty), 0)) AS total_qty_sold,
             MAX(parsed_sales_date) AS last_sale_date,
             MIN(parsed_sales_date) AS first_sale_date
         FROM sales_source

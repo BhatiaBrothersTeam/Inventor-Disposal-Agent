@@ -1,6 +1,8 @@
 ﻿import json
 import os
 import re
+import time
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -41,6 +43,11 @@ except ModuleNotFoundError:
     from server.agents.responsibilities import build_marketplace_recommendation_agent, build_responsibility_bundle
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 logger = logging.getLogger(__name__)
 
 _DEFAULT_FRONTEND_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
@@ -50,7 +57,21 @@ _FRONTEND_ORIGINS = [
     if origin.strip()
 ]
 
-app = FastAPI(title="Inventory Backend API", version="2.0.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    try:
+        db.init_db()
+        applied = db.run_migrations()
+        if applied:
+            logger.info("Database migrations applied: %s", ", ".join(applied))
+    except DatabaseUnavailableError as exc:
+        logger.warning("Starting API without database connectivity: %s", exc)
+    yield
+    db.close_db()
+
+
+app = FastAPI(title="Inventory Backend API", version="2.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_FRONTEND_ORIGINS,
@@ -95,6 +116,13 @@ _PERMISSION_MODULES = [
 ]
 
 _ALLOWED_USER_ROLES = {"admin", "manager", "operator", "viewer"}
+
+# Uploads and batch agent runs process rows synchronously, in the request handler, with
+# no background job — an unbounded file/list could hold a worker (and, for the
+# assistant-agent upload path, make one LLM call per row) for an unreasonable amount of
+# time. This is a backstop, not a tuning knob: raise it only alongside moving these
+# endpoints to a background job.
+MAX_UPLOAD_ROWS = 2000
 
 _AGENT_UPLOAD_PERMISSION_MAP = {
     "strategy": "strategy_agent",
@@ -380,6 +408,7 @@ def _create_access_token(user: dict[str, Any]) -> str:
         "email": user["email"],
         "designation": user.get("designation", ""),
         "role": user.get("role", "user"),
+        "tv": int(user.get("token_version") or 1),
         "exp": int(expires_at.timestamp()),
     }
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
@@ -387,7 +416,7 @@ def _create_access_token(user: dict[str, Any]) -> str:
 
 def _find_user_by_email(email: str) -> Optional[dict[str, Any]]:
     rows = run_query(
-        "SELECT id, name, phone, email, designation, company_name, profile_preferences, divisions, role, password_hash, is_active FROM users WHERE lower(email) = lower(%s) LIMIT 1",
+        "SELECT id, name, phone, email, designation, company_name, profile_preferences, divisions, role, password_hash, is_active, token_version FROM users WHERE lower(email) = lower(%s) LIMIT 1",
         [email],
     )
     return rows[0] if rows else None
@@ -395,7 +424,7 @@ def _find_user_by_email(email: str) -> Optional[dict[str, Any]]:
 
 def _find_user_by_id(user_id: int) -> Optional[dict[str, Any]]:
     rows = run_query(
-        "SELECT id, name, phone, email, designation, company_name, profile_preferences, divisions, role, password_hash, is_active FROM users WHERE id = %s LIMIT 1",
+        "SELECT id, name, phone, email, designation, company_name, profile_preferences, divisions, role, password_hash, is_active, token_version FROM users WHERE id = %s LIMIT 1",
         [user_id],
     )
     return rows[0] if rows else None
@@ -407,7 +436,15 @@ def _validate_token(token: str) -> Optional[dict[str, Any]]:
         user_id = int(payload.get("sub", 0))
         if user_id <= 0:
             return None
-        return _find_user_by_id(user_id)
+        user = _find_user_by_id(user_id)
+        if not user:
+            return None
+        # Version-based revocation: a password reset bumps token_version, which
+        # immediately invalidates every token issued before it, with no denylist needed.
+        token_version = int(payload.get("tv") or 1)
+        if token_version != int(user.get("token_version") or 1):
+            return None
+        return user
     except Exception:
         return None
 
@@ -431,20 +468,22 @@ def handle_database_unavailable(_: Request, exc: DatabaseUnavailableError) -> JS
     return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
-@app.on_event("startup")
-def startup_event() -> None:
+@app.exception_handler(HTTPException)
+def handle_http_exception(_: Request, exc: HTTPException) -> JSONResponse:
+    # Safety net: most routes already wrap their body in
+    # `except HTTPException: raise / except Exception: raise HTTPException(500, ...)` so a
+    # 403/404/etc. raised inside isn't swallowed by the broad catch-all. A route that
+    # forgets that guard still gets the correct status code here instead of a generic 500.
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+
+@app.get("/health")
+def health_check() -> JSONResponse:
     try:
-        db.init_db()
-        applied = db.run_migrations()
-        if applied:
-            logger.info("Database migrations applied: %s", ", ".join(applied))
-    except DatabaseUnavailableError as exc:
-        logger.warning("Starting API without database connectivity: %s", exc)
-
-
-@app.on_event("shutdown")
-def shutdown_event() -> None:
-    db.close_db()
+        run_query("SELECT 1", fetch=True)
+        return JSONResponse(status_code=200, content={"status": "ok", "db": "connected"})
+    except DatabaseUnavailableError:
+        return JSONResponse(status_code=503, content={"status": "degraded", "db": "unavailable"})
 
 
 # ── Pydantic models ──────────────────────────────────────────────────────────
@@ -455,23 +494,14 @@ class ChatRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
+    # Intentionally minimal validation: a login attempt should always reach the actual
+    # credential check and, on failure, the rate limiter and the uniform 401 response —
+    # never a 422 that (a) reveals password-policy details to an unauthenticated caller
+    # and (b) lets a guess dodge the rate limiter entirely by failing Pydantic validation
+    # before the route body ever runs. Password-complexity rules belong on account
+    # creation/reset (UserCreateRequest/UserPasswordResetRequest), not on login.
     email: str
     password: str
-
-    @field_validator("email")
-    @classmethod
-    def validate_email(cls, value: str) -> str:
-        normalized = value.strip().lower()
-        if not _EMAIL_RE.match(normalized):
-            raise ValueError("Enter a valid email address")
-        return normalized
-
-    @field_validator("password")
-    @classmethod
-    def validate_password(cls, value: str) -> str:
-        if len(value) < 8:
-            raise ValueError("Password must be at least 8 characters")
-        return value
 
 
 class ClassifyRequest(BaseModel):
@@ -557,6 +587,17 @@ class ExecuteRequest(BaseModel):
     division: str = ""
 
 
+class ExecuteBatchRequest(BaseModel):
+    skus: list[dict[str, Any]]
+
+
+class WeeklyStrategyRefreshRequest(BaseModel):
+    master_list: list[dict[str, Any]]
+    target_results: dict[str, Any] = {}
+    learning_db: dict[str, Any] = {}
+    history_analysis: dict[str, Any] = {}
+
+
 class ProfileUpdateRequest(BaseModel):
     name: str
     email: str
@@ -611,7 +652,6 @@ class ProfileUpdateRequest(BaseModel):
         if not isinstance(value, dict):
             raise ValueError("profile_preferences must be an object")
         allowed = {
-            "twoFactor",
             "emailAlerts",
         }
         cleaned: dict[str, Any] = {}
@@ -862,7 +902,6 @@ class UserCreateRequest(BaseModel):
         if not isinstance(value, dict):
             raise ValueError("profile_preferences must be an object")
         allowed = {
-            "twoFactor",
             "emailAlerts",
         }
         cleaned: dict[str, Any] = {}
@@ -946,7 +985,6 @@ class UserUpdateRequest(BaseModel):
         if not isinstance(value, dict):
             raise ValueError("profile_preferences must be an object")
         allowed = {
-            "twoFactor",
             "emailAlerts",
         }
         cleaned: dict[str, Any] = {}
@@ -982,6 +1020,43 @@ class UserPasswordResetRequest(BaseModel):
         return value
 
 
+# ── Login rate limiting ──────────────────────────────────────────────────────
+# In-memory sliding window — fine for this single-process deployment. If this app is
+# ever scaled to multiple workers/instances behind a load balancer, this needs to move
+# to a shared store (e.g. Redis) since each process would otherwise track its own
+# independent counters.
+_LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 5
+_LOGIN_RATE_LIMIT_WINDOW_SECONDS = 15 * 60
+_login_attempts: dict[str, list[float]] = {}
+
+
+def _login_rate_limit_key(request: Request, email: str) -> str:
+    client_ip = request.client.host if request.client else "unknown"
+    return f"{client_ip}:{email.strip().lower()}"
+
+
+def _recent_login_attempts(key: str) -> list[float]:
+    now = time.monotonic()
+    attempts = [t for t in _login_attempts.get(key, []) if now - t < _LOGIN_RATE_LIMIT_WINDOW_SECONDS]
+    _login_attempts[key] = attempts
+    return attempts
+
+
+def _check_login_rate_limit(request: Request, email: str) -> None:
+    key = _login_rate_limit_key(request, email)
+    if len(_recent_login_attempts(key)) >= _LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
+        raise HTTPException(status_code=429, detail="Too many login attempts. Please try again later.")
+
+
+def _record_login_failure(request: Request, email: str) -> None:
+    key = _login_rate_limit_key(request, email)
+    _recent_login_attempts(key).append(time.monotonic())
+
+
+def _reset_login_attempts(request: Request, email: str) -> None:
+    _login_attempts.pop(_login_rate_limit_key(request, email), None)
+
+
 # ── Agent endpoints ──────────────────────────────────────────────────────────
 
 @app.post("/api/register")
@@ -990,11 +1065,14 @@ def register() -> dict[str, Any]:
 
 
 @app.post("/api/login")
-def login(body: LoginRequest) -> dict[str, Any]:
+def login(body: LoginRequest, request: Request) -> dict[str, Any]:
+    _check_login_rate_limit(request, body.email)
     user = _find_user_by_email(body.email)
     stored_hash = str(user.get("password_hash", "")) if user else ""
     if not user or not _verify_password(body.password, stored_hash):
+        _record_login_failure(request, body.email)
         raise HTTPException(status_code=401, detail="Invalid email or password")
+    _reset_login_attempts(request, body.email)
 
     if not _is_bcrypt_hash(stored_hash):
         # Transparently upgrade a legacy plaintext password to bcrypt now that we know it's correct.
@@ -1512,6 +1590,8 @@ def process_agent_upload(
     records = body.records or []
     if not records:
         raise HTTPException(status_code=400, detail="records array is required")
+    if len(records) > MAX_UPLOAD_ROWS:
+        raise HTTPException(status_code=400, detail=f"Upload exceeds the {MAX_UPLOAD_ROWS}-row limit ({len(records)} rows given). Split the file into smaller batches.")
     _validate_upload_template_records(records, agent_name)
     division = _agent_division(user, body.division, records[0] if isinstance(records[0], dict) else None)
 
@@ -1799,6 +1879,8 @@ def classify_upload(
     records = body.records or []
     if not records:
         raise HTTPException(status_code=400, detail="records array is required")
+    if len(records) > MAX_UPLOAD_ROWS:
+        raise HTTPException(status_code=400, detail=f"Upload exceeds the {MAX_UPLOAD_ROWS}-row limit ({len(records)} rows given). Split the file into smaller batches.")
     _validate_upload_template_records(records, "classification")
 
     batch_rows = run_query(
@@ -2066,6 +2148,39 @@ def strategy(body: StrategyRequest, authorization: Optional[str] = Header(defaul
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+@app.post("/api/strategy/weekly-refresh")
+def strategy_weekly_refresh(body: WeeklyStrategyRefreshRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    """Makes agents.strategy.run_weekly_strategy (fully implemented, previously
+    unreachable — no route or scheduler ever called it) available on demand."""
+    user = _require_permission(authorization, "strategy_agent", "approve")
+    if not body.master_list:
+        raise HTTPException(status_code=400, detail="master_list is required")
+    if len(body.master_list) > MAX_UPLOAD_ROWS:
+        raise HTTPException(status_code=400, detail=f"master_list exceeds the {MAX_UPLOAD_ROWS}-row limit ({len(body.master_list)} rows given).")
+    division = _agent_division(user, None, *body.master_list)
+    try:
+        results = run_weekly_strategy(
+            body.master_list,
+            target_results=body.target_results,
+            learning_db=body.learning_db,
+            history_analysis=body.history_analysis,
+        )
+        _log_agent(
+            user,
+            "strategy",
+            division,
+            "strategy.weekly_refresh",
+            related_type="batch",
+            related_id=f"{len(body.master_list)} SKUs",
+            details={"sku_count": len(body.master_list)},
+        )
+        return {"results": results, "division": division}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 @app.post("/api/pricing-recommendation")
 def pricing_recommendation(body: StrategyRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
     user = _require_permission(authorization, "pricing_agent", "add")
@@ -2145,6 +2260,34 @@ def execute(body: ExecuteRequest, authorization: Optional[str] = Header(default=
             "execution.plan",
             related_type="sku",
             related_id=body.classification.get("sku"),
+        )
+        return {**result, "division": division}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/execute/batch")
+def execute_batch(body: ExecuteBatchRequest, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    """Makes agents.execution.run_execution_batch (fully implemented, previously
+    unreachable — no route or scheduler ever called it) available on demand."""
+    user = _require_permission(authorization, "execution_agent", "approve")
+    if not body.skus:
+        raise HTTPException(status_code=400, detail="skus is required")
+    if len(body.skus) > MAX_UPLOAD_ROWS:
+        raise HTTPException(status_code=400, detail=f"skus exceeds the {MAX_UPLOAD_ROWS}-row limit ({len(body.skus)} rows given).")
+    division = _agent_division(user, None, *body.skus)
+    try:
+        result = run_execution_batch(body.skus)
+        _log_agent(
+            user,
+            "execution",
+            division,
+            "execution.batch",
+            related_type="batch",
+            related_id=f"{len(body.skus)} SKUs",
+            details={"sku_count": len(body.skus), "listings_created": result.get("listings_created")},
         )
         return {**result, "division": division}
     except HTTPException:
@@ -2264,7 +2407,7 @@ def update_user(user_id: int, body: UserUpdateRequest, authorization: Optional[s
             UPDATE users
             SET name = %s, phone = %s, email = %s, designation = %s, role = %s,
                 company_name = %s, profile_preferences = %s::jsonb, divisions = %s::jsonb,
-                is_active = %s, password_hash = %s, updated_at = NOW()
+                is_active = %s, password_hash = %s, token_version = token_version + 1, updated_at = NOW()
             WHERE id = %s
             """,
             [
@@ -2344,7 +2487,9 @@ def reset_user_password(
         raise HTTPException(status_code=404, detail="User not found")
 
     run_query(
-        "UPDATE users SET password_hash = %s, updated_at = NOW() WHERE id = %s",
+        # Bumping token_version invalidates every JWT issued before this reset — the
+        # user (or whoever holds a leaked token) is signed out everywhere immediately.
+        "UPDATE users SET password_hash = %s, token_version = token_version + 1, updated_at = NOW() WHERE id = %s",
         [_hash_password(body.password), user_id],
         fetch=False,
     )
@@ -2717,9 +2862,9 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
             f"""
             SELECT item, display_name, subsidiary, total_cost
             FROM inventory_data
-            WHERE CAST(REGEXP_REPLACE(COALESCE(sum_on_hand::text,'0'),'[^0-9.]','','g') AS NUMERIC) = 0
-              AND CAST(REGEXP_REPLACE(COALESCE(total_cost::text,'0'),'[^0-9.]','','g') AS NUMERIC) > 0{direct_and}
-            ORDER BY CAST(REGEXP_REPLACE(COALESCE(total_cost::text,'0'),'[^0-9.]','','g') AS NUMERIC) DESC
+            WHERE COALESCE(safe_numeric(sum_on_hand::text), 0) = 0
+              AND COALESCE(safe_numeric(total_cost::text), 0) > 0{direct_and}
+            ORDER BY COALESCE(safe_numeric(total_cost::text), 0) DESC
             LIMIT 5
             """,
             direct_params,
@@ -2741,9 +2886,9 @@ def get_notifications(authorization: Optional[str] = Header(default=None)) -> li
             f"""
             SELECT item, display_name, sum_on_hand, subsidiary
             FROM inventory_data
-            WHERE CAST(REGEXP_REPLACE(COALESCE(sum_on_hand::text,'0'),'[^0-9.]','','g') AS NUMERIC) > 0
-              AND CAST(REGEXP_REPLACE(COALESCE(sum_on_hand::text,'0'),'[^0-9.]','','g') AS NUMERIC) < 10{direct_and}
-            ORDER BY CAST(REGEXP_REPLACE(COALESCE(total_cost::text,'0'),'[^0-9.]','','g') AS NUMERIC) DESC
+            WHERE COALESCE(safe_numeric(sum_on_hand::text), 0) > 0
+              AND COALESCE(safe_numeric(sum_on_hand::text), 0) < 10{direct_and}
+            ORDER BY COALESCE(safe_numeric(total_cost::text), 0) DESC
             LIMIT 5
             """,
             direct_params,
@@ -3268,7 +3413,7 @@ def get_subsidiary_onhand(authorization: Optional[str] = Header(default=None)) -
         if division_where:
             where = f" AND {division_where}{where}"
         rows = run_query(
-            f"SELECT subsidiary, SUM(CAST(REGEXP_REPLACE(COALESCE(sum_on_hand::text,'0'),'[^0-9.]','','g') AS NUMERIC)) AS total_on_hand FROM inventory_data WHERE 1=1{where} GROUP BY subsidiary ORDER BY total_on_hand DESC",
+            f"SELECT subsidiary, SUM(COALESCE(safe_numeric(sum_on_hand::text), 0)) AS total_on_hand FROM inventory_data WHERE 1=1{where} GROUP BY subsidiary ORDER BY total_on_hand DESC",
             division_params,
         )
         return [{"subsidiary": r["subsidiary"], "total_on_hand": float(r["total_on_hand"] or 0)} for r in rows]
@@ -3284,12 +3429,12 @@ def get_dashboard_stats(authorization: Optional[str] = Header(default=None)) -> 
         _, division_where, division_params = _require_scoped(authorization, "dashboard", "view", "subsidiary")
         where = f" WHERE {division_where}" if division_where else ""
         and_where = f" AND {division_where}" if division_where else ""
-        tv   = run_query(f"SELECT SUM(CAST(REGEXP_REPLACE(total_cost,'[^0-9.]','','g') AS NUMERIC)) AS total FROM inventory_data{where}", division_params)[0]["total"]
-        tu   = run_query(f"SELECT SUM(CAST(REGEXP_REPLACE(sum_on_hand,'[^0-9.]','','g') AS NUMERIC)) AS total FROM inventory_data{where}", division_params)[0]["total"]
+        tv   = run_query(f"SELECT SUM(safe_numeric(total_cost)) AS total FROM inventory_data{where}", division_params)[0]["total"]
+        tu   = run_query(f"SELECT SUM(safe_numeric(sum_on_hand)) AS total FROM inventory_data{where}", division_params)[0]["total"]
         loc  = run_query(f"SELECT COUNT(DISTINCT location) AS count FROM inventory_data{where}", division_params)[0]["count"]
-        ls   = run_query(f"SELECT COUNT(*) AS count FROM inventory_data WHERE CAST(REGEXP_REPLACE(sum_on_hand,'[^0-9.]','','g') AS NUMERIC) < 10{and_where}", division_params)[0]["count"]
-        tvi  = run_query(f"SELECT item, display_name, inventory_number, location, CAST(REGEXP_REPLACE(total_cost,'[^0-9.]','','g') AS NUMERIC) AS val FROM inventory_data{where} ORDER BY val DESC NULLS LAST LIMIT 5", division_params)
-        tqi  = run_query(f"SELECT item, display_name, primary_units_type, agency_brand, CAST(REGEXP_REPLACE(sum_on_hand,'[^0-9.]','','g') AS NUMERIC) AS qty FROM inventory_data{where} ORDER BY qty DESC NULLS LAST LIMIT 5", division_params)
+        ls   = run_query(f"SELECT COUNT(*) AS count FROM inventory_data WHERE safe_numeric(sum_on_hand) < 10{and_where}", division_params)[0]["count"]
+        tvi  = run_query(f"SELECT item, display_name, inventory_number, location, safe_numeric(total_cost) AS val FROM inventory_data{where} ORDER BY val DESC NULLS LAST LIMIT 5", division_params)
+        tqi  = run_query(f"SELECT item, display_name, primary_units_type, agency_brand, safe_numeric(sum_on_hand) AS qty FROM inventory_data{where} ORDER BY qty DESC NULLS LAST LIMIT 5", division_params)
         return {"totalValue": float(tv or 0), "totalUnits": float(tu or 0), "activeLocations": int(loc or 0), "lowStockAlerts": int(ls or 0), "topValueItems": tvi, "topQuantities": tqi}
     except HTTPException:
         raise
@@ -3314,8 +3459,8 @@ def get_filter_options(authorization: Optional[str] = Header(default=None)) -> d
 
 @app.get("/api/dashboard/breakdown")
 def get_breakdown(categories: Optional[str] = None, brands: Optional[str] = None, subsidiaries: Optional[str] = None, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    n = "CAST(REGEXP_REPLACE(COALESCE(total_cost::text,'0'),'[^0-9.]','','g') AS NUMERIC)"
-    u = "CAST(REGEXP_REPLACE(COALESCE(sum_on_hand::text,'0'),'[^0-9.]','','g') AS NUMERIC)"
+    n = "COALESCE(safe_numeric(total_cost::text), 0)"
+    u = "COALESCE(safe_numeric(sum_on_hand::text), 0)"
     try:
         _, division_where, division_params = _require_scoped(authorization, "dashboard", "view", "subsidiary")
         conds: list[str] = []
@@ -3347,8 +3492,8 @@ def get_breakdown(categories: Optional[str] = None, brands: Optional[str] = None
 
 # ── Sales endpoints ───────────────────────────────────────────────────────────
 
-_SA = "COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(amount,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC"
-_SQ = "COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(qty,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC"
+_SA = "COALESCE(safe_numeric(amount), 0)"
+_SQ = "COALESCE(safe_numeric(qty), 0)"
 
 # Known brand typo corrections
 _BRAND_FIXES: dict[str, str] = {

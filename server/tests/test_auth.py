@@ -26,6 +26,18 @@ def test_login_unknown_email_rejected(client):
     assert response.status_code == 401
 
 
+def test_login_short_or_malformed_input_returns_uniform_401(client):
+    # Regression: LoginRequest used to reuse the account-creation password/email
+    # validators, so a short password guess or a malformed email 422'd instead of
+    # 401'ing - leaking password-policy details, and skipping the rate limiter entirely
+    # since Pydantic validation runs before the route body (and its rate-limit check).
+    short_password = client.post("/api/login", json={"email": "someone@example.com", "password": "short"})
+    assert short_password.status_code == 401
+
+    bad_email = client.post("/api/login", json={"email": "not-an-email", "password": "Whatever123"})
+    assert bad_email.status_code == 401
+
+
 def test_user_role_validation_is_case_insensitive():
     for role in ["admin", "Admin", "manager", "Manager", "operator", "Operator", "viewer", "Viewer"]:
         user = UserCreateRequest(
@@ -73,20 +85,26 @@ def test_password_reveal_endpoint_no_longer_exists(client, db_module):
 
 def test_password_reset_endpoint_changes_password_only(client, db_module):
     user_id = create_user(db_module, email="carol@example.com", role="admin", password="Correct123")
-    token = login(client, "carol@example.com", "Correct123")
+    token_before_reset = login(client, "carol@example.com", "Correct123")
 
     response = client.put(
         f"/api/users/{user_id}/password",
         json={"password": "BrandNewPass1"},
-        headers=auth_headers(token),
+        headers=auth_headers(token_before_reset),
     )
     assert response.status_code == 200
     assert "password" not in response.json()
 
     # New password works; old one no longer does.
-    login(client, "carol@example.com", "BrandNewPass1")
+    new_token = login(client, "carol@example.com", "BrandNewPass1")
     stale = client.post("/api/login", json={"email": "carol@example.com", "password": "Correct123"})
     assert stale.status_code == 401
+
+    # Version-based JWT revocation: the token issued BEFORE the reset must now be
+    # rejected outright (not just the password), even though it hasn't expired yet.
+    assert client.get("/api/me", headers=auth_headers(token_before_reset)).status_code == 401
+    # A token issued AFTER the reset carries the new token_version and still works.
+    assert client.get("/api/me", headers=auth_headers(new_token)).status_code == 200
 
 
 def test_password_reset_ignores_incomplete_profile_fields(client, db_module):
@@ -102,6 +120,24 @@ def test_password_reset_ignores_incomplete_profile_fields(client, db_module):
         headers=auth_headers(token),
     )
     assert response.status_code == 200
+
+
+def test_login_rate_limit_trips_and_resets(client, db_module):
+    create_user(db_module, email="erin@example.com", password="Correct123")
+
+    for _ in range(5):
+        response = client.post("/api/login", json={"email": "erin@example.com", "password": "WrongPassword1"})
+        assert response.status_code == 401
+
+    # The 6th rapid attempt for the same email (from the same client IP) is throttled,
+    # even with the correct password this time.
+    sixth = client.post("/api/login", json={"email": "erin@example.com", "password": "Correct123"})
+    assert sixth.status_code == 429
+
+    # A different email from the same client is unaffected — the limit is per email+IP.
+    create_user(db_module, email="frank@example.com", password="Correct123")
+    other = client.post("/api/login", json={"email": "frank@example.com", "password": "Correct123"})
+    assert other.status_code == 200
 
 
 def test_me_requires_authorization(client):

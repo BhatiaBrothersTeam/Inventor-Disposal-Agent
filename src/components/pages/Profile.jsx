@@ -28,7 +28,6 @@ export const Profile = () => {
   }, [initialFormData]);
   
   const [settings, setSettings] = useState({
-    twoFactor: true,
     emailAlerts: false,
   });
 
@@ -36,7 +35,6 @@ export const Profile = () => {
     const prefs = user?.profile_preferences;
     if (prefs && typeof prefs === 'object') {
       setSettings({
-        twoFactor: Boolean(prefs.twoFactor),
         emailAlerts: Boolean(prefs.emailAlerts),
       });
     }
@@ -79,14 +77,9 @@ export const Profile = () => {
       || formData.designation !== initialFormData.designation
       || formData.company_name !== initialFormData.company_name;
     const currentPrefs = user?.profile_preferences && typeof user.profile_preferences === 'object'
-      ? {
-        twoFactor: Boolean(user.profile_preferences.twoFactor),
-        emailAlerts: Boolean(user.profile_preferences.emailAlerts),
-      }
-      : { twoFactor: false, emailAlerts: false };
-    const prefChanged =
-      currentPrefs.twoFactor !== settings.twoFactor
-      || currentPrefs.emailAlerts !== settings.emailAlerts;
+      ? { emailAlerts: Boolean(user.profile_preferences.emailAlerts) }
+      : { emailAlerts: false };
+    const prefChanged = currentPrefs.emailAlerts !== settings.emailAlerts;
     return formChanged || prefChanged;
   }, [formData, initialFormData, settings, user]);
 
@@ -112,7 +105,6 @@ export const Profile = () => {
         designation: formData.designation.trim(),
         company_name: formData.company_name.trim(),
         profile_preferences: {
-          twoFactor: Boolean(settings.twoFactor),
           emailAlerts: Boolean(settings.emailAlerts),
         },
       };
@@ -210,17 +202,6 @@ export const Profile = () => {
             <div className="settings-group">
               <h3 className="widget-header" style={{marginBottom: '20px'}}>Security & Preferences</h3>
               
-              <div className="toggle-row">
-                <div className="toggle-info">
-                  <h4>Two-Factor Authentication</h4>
-                  <p>Add an extra layer of security to your account.</p>
-                </div>
-                <label className="switch">
-                  <input type="checkbox" checked={settings.twoFactor} onChange={() => toggleSetting('twoFactor')} />
-                  <span className="slider"></span>
-                </label>
-              </div>
-
               <div className="toggle-row">
                 <div className="toggle-info">
                   <h4>Email Notifications</h4>

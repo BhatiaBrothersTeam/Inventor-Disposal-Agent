@@ -22,9 +22,9 @@ import re
 from typing import Any
 
 try:
-    from ..db import extract_json, get_llm_model, get_openai, run_query, safe_pg_date_expr
+    from ..db import extract_json, get_llm_model, get_openai, parse_float as _parse_float, run_query, safe_pg_date_expr
 except ImportError:
-    from db import extract_json, get_llm_model, get_openai, run_query, safe_pg_date_expr
+    from db import extract_json, get_llm_model, get_openai, parse_float as _parse_float, run_query, safe_pg_date_expr
 
 _STRATEGY_OPTIONS = [
     "Direct Buyer",
@@ -157,16 +157,6 @@ _PROMPT_OUTPUT_TEMPLATE = {
             "approval_status": "",
         },
 }
-
-
-def _parse_float(value: Any, default: float = 0.0) -> float:
-    text = re.sub(r"[^0-9.\-]", "", str(value or "")).strip()
-    if not text:
-        return default
-    try:
-        return float(text)
-    except ValueError:
-        return default
 
 
 def _parse_age_days(value: Any) -> int | None:
@@ -669,22 +659,22 @@ def _fetch_inventory_context(payload: dict[str, Any]) -> dict[str, Any]:
             SUM(
                 CASE
                     WHEN parsed_sales_date >= CURRENT_DATE - INTERVAL '90 days'
-                    THEN COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(qty,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC
+                    THEN COALESCE(safe_numeric(qty), 0)
                     ELSE 0
                 END
             ) AS qty_90,
             SUM(
                 CASE
                     WHEN parsed_sales_date >= CURRENT_DATE - INTERVAL '365 days'
-                    THEN COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(qty,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC
+                    THEN COALESCE(safe_numeric(qty), 0)
                     ELSE 0
                 END
             ) AS qty_365,
             SUM(
-                COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(qty,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC
+                COALESCE(safe_numeric(qty), 0)
             ) AS qty_total,
             SUM(
-                COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(amount,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC
+                COALESCE(safe_numeric(amount), 0)
             ) AS amount_total,
             MAX(parsed_sales_date) AS last_sale_date
         FROM sales_source
@@ -699,7 +689,7 @@ def _fetch_inventory_context(payload: dict[str, Any]) -> dict[str, Any]:
     if product_category or product_segment:
         comparables_rows = run_query(
             """
-            SELECT AVG(NULLIF(REGEXP_REPLACE(COALESCE(avg_cost::text, '0'), '[^0-9.]', '', 'g'), '')::NUMERIC) AS comparable_avg_cost
+            SELECT AVG(safe_numeric(avg_cost::text)) AS comparable_avg_cost
             FROM inventory_data
             WHERE (
                 (product_category = %s AND %s IS NOT NULL)

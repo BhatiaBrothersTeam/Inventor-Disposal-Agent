@@ -20,9 +20,9 @@ import re
 from typing import Any
 
 try:
-    from ..db import run_query
+    from ..db import parse_float as _parse_float, run_query
 except ImportError:
-    from db import run_query
+    from db import parse_float as _parse_float, run_query
 
 try:
     from .classification import classify_sku
@@ -292,10 +292,6 @@ def _build_marketplace_segment_ranks(
     return ranked
 
 
-def _parse_float(value: Any) -> float:
-    return float(re.sub(r"[^0-9.]", "", str(value or "0")) or 0)
-
-
 def _extract_discount_band(strategy: dict[str, Any]) -> tuple[float, float, str]:
     dr = strategy.get("discount_range") or {}
     if dr.get("min_percent") is not None and dr.get("max_percent") is not None:
@@ -340,14 +336,14 @@ def _get_sales_snapshot(item_code: str) -> dict[str, Any]:
             SUM(
                 CASE
                     WHEN sales_date::date >= CURRENT_DATE - INTERVAL '90 days'
-                    THEN COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(qty,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC
+                    THEN COALESCE(safe_numeric(qty), 0)
                     ELSE 0
                 END
             ) AS qty_90,
             SUM(
                 CASE
                     WHEN sales_date::date >= CURRENT_DATE - INTERVAL '365 days'
-                    THEN COALESCE(NULLIF(REGEXP_REPLACE(COALESCE(qty,'0'),'[^0-9.]','','g'),''),'0')::NUMERIC
+                    THEN COALESCE(safe_numeric(qty), 0)
                     ELSE 0
                 END
             ) AS qty_365,
