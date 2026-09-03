@@ -2,6 +2,7 @@
 fastapi==0.141.1
 starlette==1.6.0
 uvicorn==0.35.0
+httptools==0.8.0
 
 # Data validation (used directly via pydantic.BaseModel/field_validator)
 pydantic==2.13.3
