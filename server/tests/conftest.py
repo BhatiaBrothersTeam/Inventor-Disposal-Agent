@@ -131,7 +131,7 @@ def create_user(
 def login(client, email: str, password: str = "TestPass123") -> str:
     response = client.post("/api/login", json={"email": email, "password": password})
     assert response.status_code == 200, response.text
-    return response.json()["access_token"]
+    return response.cookies["inventory_session"]
 
 
 def auth_headers(token: str) -> dict[str, str]:

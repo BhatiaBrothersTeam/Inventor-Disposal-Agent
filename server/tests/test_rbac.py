@@ -85,3 +85,38 @@ def test_unrestricted_user_sees_all_divisions(client, db_module):
     response = client.get("/api/inventory?limit=100", headers=auth_headers(token))
     subsidiaries = {row["subsidiary"] for row in response.json()["data"]}
     assert {"Division A", "Division B"}.issubset(subsidiaries)
+
+
+def test_disposal_dashboard_uses_selected_division(client, db_module):
+    seed_inventory_row(
+        db_module,
+        item="AGED-A",
+        inventory_number="AGED-A",
+        subsidiary="Dashboard Division A",
+        total_cost="50.00",
+    )
+    seed_inventory_row(
+        db_module,
+        item="AGED-B",
+        inventory_number="AGED-B",
+        subsidiary="Dashboard Division B",
+        total_cost="90.00",
+    )
+    create_user(
+        db_module,
+        email="assistant@example.com",
+        divisions=["Dashboard Division A", "Dashboard Division B"],
+        permissions={"ai_assistant": ["view"]},
+    )
+    token = login(client, "assistant@example.com")
+
+    response = client.get(
+        "/api/assistant/disposal-dashboard?division=Dashboard%20Division%20A",
+        headers=auth_headers(token),
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["division"] == "Dashboard Division A"
+    assert payload["kpis"]["aged_stock_value"] == 50.0
+    assert {item["item"] for item in payload["top_items"]} == {"AGED-A"}

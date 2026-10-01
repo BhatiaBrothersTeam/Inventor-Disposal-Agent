@@ -15,16 +15,17 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.requests import Request
+from fastapi.responses import Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
 
 try:
-    from server.db import run_query
+    from server.db import run_query, safe_pg_date_expr
     from server.db import DatabaseUnavailableError
     from server import db
     from server import agent_hub
 except ModuleNotFoundError:
-    from db import run_query
+    from db import run_query, safe_pg_date_expr
     from db import DatabaseUnavailableError
     import db
     import agent_hub
@@ -83,9 +84,19 @@ app.add_middleware(
 JWT_SECRET = (os.getenv("JWT_SECRET") or "").strip()
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "120"))
+AUTH_COOKIE = "inventory_session"
 
 if not JWT_SECRET:
     raise RuntimeError("JWT_SECRET is required in server/.env")
+
+
+@app.middleware("http")
+async def cookie_authorization(request: Request, call_next):
+    if request.cookies.get(AUTH_COOKIE) and b"authorization" not in dict(request.scope["headers"]):
+        request.scope["headers"].append(
+            (b"authorization", f"Bearer {request.cookies[AUTH_COOKIE]}".encode("ascii", errors="ignore"))
+        )
+    return await call_next(request)
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -481,6 +492,20 @@ def handle_http_exception(_: Request, exc: HTTPException) -> JSONResponse:
 def health_check() -> JSONResponse:
     try:
         run_query("SELECT 1", fetch=True)
+        return JSONResponse(status_code=200, content={"status": "ok", "db": "connected"})
+    except DatabaseUnavailableError:
+        return JSONResponse(status_code=503, content={"status": "degraded", "db": "unavailable"})
+
+
+@app.get("/api/health")
+def api_health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/ready")
+def api_ready() -> JSONResponse:
+    try:
+        run_query("SELECT 1")
         return JSONResponse(status_code=200, content={"status": "ok", "db": "connected"})
     except DatabaseUnavailableError:
         return JSONResponse(status_code=503, content={"status": "degraded", "db": "unavailable"})
@@ -1065,7 +1090,7 @@ def register() -> dict[str, Any]:
 
 
 @app.post("/api/login")
-def login(body: LoginRequest, request: Request) -> dict[str, Any]:
+def login(body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
     _check_login_rate_limit(request, body.email)
     user = _find_user_by_email(body.email)
     stored_hash = str(user.get("password_hash", "")) if user else ""
@@ -1083,9 +1108,11 @@ def login(body: LoginRequest, request: Request) -> dict[str, Any]:
         )
 
     token = _create_access_token(user)
+    response.set_cookie(
+        AUTH_COOKIE, token, max_age=JWT_EXPIRE_MINUTES * 60,
+        httponly=True, secure=True, samesite="strict", path="/api",
+    )
     return {
-        "access_token": token,
-        "token_type": "bearer",
         "user": _public_user(user),
     }
 
@@ -1152,8 +1179,8 @@ def get_me_legacy(authorization: Optional[str] = Header(default=None)) -> dict[s
 
 
 @app.post("/api/logout")
-def logout(_: Optional[str] = Header(default=None)) -> dict[str, Any]:
-    # JWT sessions are stateless; frontend clears stored token on logout.
+def logout(response: Response) -> dict[str, Any]:
+    response.delete_cookie(AUTH_COOKIE, path="/api", secure=True, httponly=True, samesite="strict")
     return {"success": True}
 
 @app.post("/api/chat")
@@ -1169,6 +1196,129 @@ def chat(body: ChatRequest, authorization: Optional[str] = Header(default=None))
     except Exception as exc:
         _log_agent(user, "assistant", division, "assistant.chat", status="Failed", details={"error": str(exc)})
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/assistant/disposal-dashboard")
+def get_disposal_dashboard(
+    division: str = "",
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    user = _require_permission(authorization, "ai_assistant", "view")
+    selected_division = division.strip()
+    conditions: list[str] = []
+    params: list[Any] = []
+
+    allowed_divisions = agent_hub.user_divisions(user)
+    if allowed_divisions:
+        conditions.append("LOWER(i.subsidiary) = ANY(%s)")
+        params.append([item.lower() for item in allowed_divisions])
+    if selected_division and selected_division != agent_hub.ALL_DIVISIONS:
+        _assert_division_access(user, selected_division)
+        conditions.append("LOWER(i.subsidiary) = LOWER(%s)")
+        params.append(selected_division)
+
+    inventory_where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    sales_date = safe_pg_date_expr("sales_date")
+    scoped_inventory = f"""
+        SELECT i.item, i.inventory_number, i.display_name, i.agency_brand,
+               i.product_category, i.subsidiary,
+               COALESCE(safe_numeric(i.total_cost), 0) AS stock_value
+        FROM inventory_data i
+        {inventory_where}
+    """
+    aged_cte = f"""
+        WITH scoped_inventory AS ({scoped_inventory}),
+        last_sales AS (
+            SELECT item, MAX({sales_date}) AS last_sale_date
+            FROM sales_data
+            GROUP BY item
+        ),
+        aged_inventory AS (
+            SELECT inventory.*, sales.last_sale_date
+            FROM scoped_inventory inventory
+            LEFT JOIN last_sales sales ON sales.item = inventory.item
+            WHERE sales.last_sale_date IS NULL
+               OR sales.last_sale_date <= CURRENT_DATE - INTERVAL '365 days'
+        )
+    """
+
+    summary = run_query(
+        f"{aged_cte} SELECT COALESCE(SUM(stock_value), 0) AS aged_value, COUNT(*) AS aged_items FROM aged_inventory",
+        params,
+    )[0]
+    top_items = run_query(
+        f"""{aged_cte}
+        SELECT item, inventory_number, display_name, agency_brand, product_category, subsidiary,
+               stock_value, last_sale_date
+        FROM aged_inventory
+        ORDER BY stock_value DESC, item ASC
+        LIMIT 6
+        """,
+        params,
+    )
+    top_brands = run_query(
+        f"""{aged_cte}
+        SELECT COALESCE(agency_brand, 'Unbranded') AS label, SUM(stock_value) AS stock_value
+        FROM aged_inventory
+        GROUP BY agency_brand
+        ORDER BY stock_value DESC NULLS LAST
+        LIMIT 3
+        """,
+        params,
+    )
+    top_categories = run_query(
+        f"""{aged_cte}
+        SELECT COALESCE(product_category, 'Uncategorised') AS label, SUM(stock_value) AS stock_value
+        FROM aged_inventory
+        GROUP BY product_category
+        ORDER BY stock_value DESC NULLS LAST
+        LIMIT 3
+        """,
+        params,
+    )
+    sales_scope = f"SELECT DISTINCT item FROM inventory_data i {inventory_where}"
+    sales_summary = run_query(
+        f"""
+        WITH scoped_items AS ({sales_scope}), parsed_sales AS (
+            SELECT sales.item, {sales_date} AS sold_at, COALESCE(safe_numeric(sales.amount), 0) AS amount
+            FROM sales_data sales
+            INNER JOIN scoped_items inventory ON inventory.item = sales.item
+        )
+        SELECT
+            COALESCE(SUM(amount) FILTER (WHERE sold_at >= DATE_TRUNC('week', CURRENT_DATE)), 0) AS cleared_value,
+            MAX(sold_at) AS latest_sale_date
+        FROM parsed_sales
+        """,
+        params,
+    )[0]
+
+    # TODO: Add division and channel fields to enquiry records, then replace these
+    # zero values with scoped enquiry/conversion/channel aggregates.
+    channels = [
+        {"name": "WhatsApp", "enquiries": 0, "conversions": 0},
+        {"name": "Email", "enquiries": 0, "conversions": 0},
+        {"name": "Dormant accounts", "enquiries": 0, "conversions": 0},
+        {"name": "Marketplaces", "enquiries": 0, "conversions": 0},
+    ]
+    return {
+        "division": selected_division or agent_hub.ALL_DIVISIONS,
+        "freshness": {
+            "stock": "Live inventory",
+            "sales": str(sales_summary.get("latest_sale_date") or "No sales date"),
+        },
+        "kpis": {
+            "aged_stock_value": float(summary.get("aged_value") or 0),
+            "aged_item_count": int(summary.get("aged_items") or 0),
+            "enquiries": 0,
+            "conversions": 0,
+            "stock_cleared": float(sales_summary.get("cleared_value") or 0),
+            "top_channel": "No data",
+        },
+        "channels": channels,
+        "top_items": top_items,
+        "top_brands": top_brands,
+        "top_categories": top_categories,
+    }
 
 
 @app.post("/api/classify")
@@ -3722,6 +3872,30 @@ def sales_top_items(year: Optional[str] = None, month: Optional[str] = None, div
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+try:
+    from routers import admin as admin_routes, agents as agents_routes, auth as auth_routes, chat as chat_routes, inventory as inventory_routes
+except ModuleNotFoundError:
+    from server.routers import admin as admin_routes, agents as agents_routes, auth as auth_routes, chat as chat_routes, inventory as inventory_routes
+
+import sys
+
+_handlers = sys.modules[__name__]
+for _router_module in (auth_routes, chat_routes, agents_routes, admin_routes, inventory_routes):
+    _router_module.register(_handlers)
+
+_router_endpoints = {
+    route.endpoint
+    for _router_module in (auth_routes, chat_routes, agents_routes, admin_routes, inventory_routes)
+    for route in _router_module.router.routes
+}
+app.router.routes[:] = [
+    route for route in app.router.routes
+    if getattr(route, "endpoint", None) not in _router_endpoints
+]
+for _router_module in (auth_routes, chat_routes, agents_routes, admin_routes, inventory_routes):
+    app.include_router(_router_module.router)
 
 
 if __name__ == "__main__":

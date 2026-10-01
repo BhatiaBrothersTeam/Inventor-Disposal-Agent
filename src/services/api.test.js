@@ -55,13 +55,14 @@ describe('apiFetch', () => {
     window.removeEventListener(AUTH_EXPIRED_EVENT, handler);
   });
 
-  it('attaches the Authorization header from the stored token', async () => {
+  it('sends cookies instead of the stored token', async () => {
     localStorage.setItem('inventory.auth.token', 'my-token');
     fetch.mockResolvedValueOnce(mockJsonResponse(200, {}));
 
     await apiFetch('/me');
 
     const [, options] = fetch.mock.calls[0];
-    expect(options.headers.Authorization).toBe('Bearer my-token');
+    expect(options.credentials).toBe('include');
+    expect(options.headers.Authorization).toBeUndefined();
   });
 });

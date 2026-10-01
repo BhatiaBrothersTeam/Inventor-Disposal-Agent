@@ -6,13 +6,32 @@ from main import UserCreateRequest
 from tests.conftest import auth_headers, create_user, login
 
 
-def test_login_success_returns_token(client, db_module):
+def test_login_sets_secure_cookie(client, db_module):
     create_user(db_module, email="alice@example.com", password="Correct123", role="admin")
     response = client.post("/api/login", json={"email": "alice@example.com", "password": "Correct123"})
     assert response.status_code == 200
     body = response.json()
-    assert body["access_token"]
+    assert "access_token" not in body
+    cookie = response.headers["set-cookie"]
+    assert "inventory_session=" in cookie
+    assert "httponly" in cookie.lower()
+    assert "secure" in cookie.lower()
+    assert "samesite=strict" in cookie.lower()
     assert body["user"]["email"] == "alice@example.com"
+
+
+def test_cookie_auth_and_logout(client, db_module):
+    create_user(db_module, email="cookie@example.com", password="Correct123")
+    token = login(client, "cookie@example.com", "Correct123")
+    client.cookies.set("inventory_session", token)
+    assert client.get("/api/me").status_code == 200
+    response = client.post("/api/logout")
+    assert "Max-Age=0" in response.headers["set-cookie"]
+
+
+def test_invalid_cookie_returns_401(client):
+    client.cookies.set("inventory_session", "not-a-valid-token")
+    assert client.get("/api/me").status_code == 401
 
 
 def test_login_wrong_password_rejected(client, db_module):

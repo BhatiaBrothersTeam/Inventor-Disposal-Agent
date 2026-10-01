@@ -22,13 +22,8 @@ const API_URL = API_BASE;
 const TOKEN_KEY = 'inventory.auth.token';
 const DIVISION_KEY = 'inventory.active.division';
 
-const getStoredToken = () => {
-  try {
-    return localStorage.getItem(TOKEN_KEY);
-  } catch {
-    return null;
-  }
-};
+const fetch = (url, options) => globalThis.fetch(url, { ...options, credentials: 'include' });
+const getStoredToken = () => null;
 
 // Division/Business tag applied to every shared-agent request.
 export const getActiveDivision = () => {
@@ -53,9 +48,8 @@ const withDivision = (body = {}) => {
   return division ? { ...body, division } : body;
 };
 
-const withAuthHeaders = (token) => ({
+const withAuthHeaders = () => ({
   'Content-Type': 'application/json',
-  ...(token ? { Authorization: `Bearer ${token}` } : {}),
 });
 
 export const AUTH_EXPIRED_EVENT = 'inventory:auth-expired';
@@ -70,7 +64,7 @@ const clearStoredAuth = () => {
 };
 
 /**
- * Shared fetch wrapper: attaches auth headers, parses JSON responses, and always
+ * Shared fetch wrapper: sends the session cookie, parses JSON responses, and always
  * throws a real Error on a non-ok response instead of returning a fabricated
  * success value. On a 401, it also clears the stored session and notifies
  * AuthContext so the app redirects to /login instead of silently failing.
@@ -119,10 +113,10 @@ export const loginUser = async (email, password) => {
   }
 };
 
-export const fetchCurrentUser = async (token) => {
+export const fetchCurrentUser = async () => {
   try {
     const response = await fetch(`${API_BASE}/me`, {
-      headers: withAuthHeaders(token),
+      headers: withAuthHeaders(),
     });
     if (!response.ok) {
       return null;
@@ -133,6 +127,8 @@ export const fetchCurrentUser = async (token) => {
     return null;
   }
 };
+
+export const logoutUser = () => fetch(`${API_BASE}/logout`, { method: 'POST' });
 
 export const updateMyProfile = async (payload) => {
   const res = await fetch(`${API_BASE}/me`, {
@@ -875,6 +871,11 @@ export const fetchDivisions = async () => {
     throw new Error(parseApiError(body, 'Failed to load divisions'));
   }
   return res.json();
+};
+
+export const fetchDisposalDashboard = async (division = '') => {
+  const query = division ? `?division=${encodeURIComponent(division)}` : '';
+  return apiFetch(`/assistant/disposal-dashboard${query}`);
 };
 
 export const fetchAgentReportFilterOptions = async () => {

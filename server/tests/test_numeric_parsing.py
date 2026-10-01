@@ -12,6 +12,24 @@ import pytest
 from db import parse_float
 
 
+def test_llm_requires_model_and_reports_provider_failure(monkeypatch):
+    import db
+
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    with pytest.raises(RuntimeError, match="LLM_MODEL must be set"):
+        db.get_llm_model()
+
+    monkeypatch.setenv("LLM_MODEL", "openai/test-model")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    def failed_completion(**kwargs):
+        raise ConnectionError("provider connection failed")
+
+    monkeypatch.setattr(db, "completion", failed_completion)
+    with pytest.raises(RuntimeError, match="LLM model call failed"):
+        db.get_openai().chat.completions.create(messages=[])
+
+
 # ── Python: parse_float() ────────────────────────────────────────────────────
 
 @pytest.mark.parametrize(

@@ -1,67 +1,50 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { Send, Bot, User, Sparkles, Trash2, Copy, Check, AlertTriangle, TrendingDown, Target, Zap, BarChart2 } from 'lucide-react';
-import ReactMarkdown from 'react-markdown';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Bot, Trash2 } from 'lucide-react';
+import { useDivision } from '../../context/DivisionContext';
+import { AUTH_EXPIRED_EVENT, fetchDisposalDashboard } from '../../services/api';
 import { downloadExcelFromRows, downloadPdfFromRows } from '../../utils/agentExport';
-import { AUTH_EXPIRED_EVENT } from '../../services/api';
-import ClassificationControls from './ClassificationControls';
+import {
+  Composer, CopyStatus, EmptyState, ErrorCard, GuardrailBar, KpiStrip, LoadingCards,
+  QuickActions, RailToggle, ResultCard, RightRail, ScopeBar, guardrailContext,
+} from './assistant/DisposalAssistantComponents';
 import './ChatAgent.css';
 
-const API_URL = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api').replace(/\/$/, '');
+const API_URL = (import.meta.env.VITE_API_URL || `http://${window.location.hostname || '127.0.0.1'}:8001/api`).replace(/\/$/, '');
 const CHAT_TIMEOUT_MS = 30000;
-const TOKEN_KEY = 'inventory.auth.token';
-const USER_KEY = 'inventory.auth.user';
+const HISTORY_KEY = 'intellistock-disposal-analysis-history';
 
-function getStoredToken() {
-  try {
-    return localStorage.getItem(TOKEN_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function handleAuthExpired() {
-  try {
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(USER_KEY);
-  } catch {
-    /* storage unavailable */
-  }
-  window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
-}
-
-const SUGGESTIONS = [
-  'Show inventory details for TPC FZE',
-  'What is the total inventory value for BHATIA BROTHERS FZE?',
-  'Classify item SKU-1234 for disposal',
-  'What should I do with slow-moving stock in Warehouse B?',
-  'List all low-stock items (on hand less than 5)',
-  'Show me the top 10 most valuable inventory items',
-];
-
-const HISTORY_ACTIONS = [
-  { key: 'classification', label: 'Classification History', prompt: 'Classification Agent: Show my history' },
-  { key: 'strategy', label: 'Strategy History', prompt: 'Strategy Agent: Show my history' },
-  { key: 'execution', label: 'Execution History', prompt: 'Execution Agent: Show my history' },
-];
-
-const HISTORY_CONTEXTS = [
-  { key: 'auto', label: 'Auto' },
-  { key: 'classification', label: 'Classification' },
-  { key: 'strategy', label: 'Strategy' },
-  { key: 'execution', label: 'Execution' },
-];
-
-// ── Disposal result cards ────────────────────────────────────────────────────
-
-const CLASSIFICATION_COLORS = {
-  DEAD: { bg: '#fef2f2', border: '#fecaca', text: '#991b1b', badge: '#ef4444' },
-  SLOW: { bg: '#fffbeb', border: '#fde68a', text: '#92400e', badge: '#f59e0b' },
-  FAST: { bg: '#f0fdf4', border: '#bbf7d0', text: '#14532d', badge: '#22c55e' },
-  CORE: { bg: '#eff6ff', border: '#bfdbfe', text: '#1e3a5f', badge: '#3b82f6' },
+const EMPTY_DASHBOARD = {
+  freshness: { stock: 'live', sales: 'No sales date' },
+  kpis: {}, channels: [], top_items: [], top_brands: [], top_categories: [],
 };
 
-const STRATEGY_ICONS = { BULK: '📦', BUNDLE: '🎁', EXPORT: '✈️', DIRECT: '🛒', SCRAP: '🗑️' };
-const URGENCY_COLORS = { HIGH: '#ef4444', MEDIUM: '#f59e0b', LOW: '#22c55e' };
+const formatAed = (value) => `AED ${Number(value || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+
+function buildSuggestions(dashboard, divisionLabel) {
+  const items = dashboard.top_items || [];
+  const topItem = items[0];
+  const nextItem = items[1] || topItem;
+  const topBrand = dashboard.top_brands?.[0]?.label || 'top aged-stock brand';
+  const topCategory = dashboard.top_categories?.[0]?.label || 'aged inventory';
+  const itemLabel = topItem?.display_name || topItem?.item || 'highest-value aged SKU';
+  const nextItemLabel = nextItem?.display_name || nextItem?.item || itemLabel;
+  return [
+    { title: 'Top aged SKUs by value', description: `${dashboard.kpis?.aged_item_count || 0} aged items in ${divisionLabel}`, prompt: `Show the top 20 aged SKUs by value for ${divisionLabel} and what to push this week.`, icon: 'ranking' },
+    { title: 'Buyer shortlist', description: `Best-fit buyers for ${topCategory}`, prompt: `Build a buyer shortlist for aged ${topCategory} stock in ${divisionLabel}.`, icon: 'buyers' },
+    { title: 'Channel plan', description: itemLabel, prompt: `Build a 7-day channel plan to generate enquiries for ${itemLabel} in ${divisionLabel}.`, icon: 'plan' },
+    { title: 'Outreach scripts', description: `${topBrand} clearance stock`, prompt: `Write WhatsApp, email, LinkedIn and call scripts for ${topBrand} aged stock in ${divisionLabel}.`, icon: 'scripts' },
+    { title: 'Marketplace listing', description: nextItemLabel, prompt: `Create a buyer-ready marketplace listing for ${nextItemLabel} in ${divisionLabel}.`, icon: 'listing' },
+    { title: 'Weekly review', description: `Channel results for ${divisionLabel}`, prompt: `Review which channels produced enquiries and conversions this week for ${divisionLabel}.`, icon: 'review' },
+  ];
+}
+
+function channelStatus({ enquiries, conversions }) {
+  if (!enquiries) return 'Pause';
+  const rate = conversions / enquiries;
+  if (rate >= 0.25) return 'Scale';
+  if (rate >= 0.1) return 'Keep';
+  return 'Fix';
+}
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -70,13 +53,8 @@ function isRecord(value) {
 async function parseResponseBody(response) {
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
-    try {
-      return await response.json();
-    } catch {
-      return null;
-    }
+    try { return await response.json(); } catch { return null; }
   }
-
   try {
     const text = await response.text();
     return text ? { detail: text } : null;
@@ -86,504 +64,228 @@ async function parseResponseBody(response) {
 }
 
 async function postJson(path, payload, signal) {
-  const token = getStoredToken();
   const response = await fetch(`${API_URL}${path}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify(payload),
-    signal,
+    method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload), signal,
   });
-
   const body = await parseResponseBody(response);
   if (!response.ok) {
-    if (response.status === 401) {
-      handleAuthExpired();
-    }
-    const message = isRecord(body)
-      ? body.detail || body.error || `Request failed with status ${response.status}`
-      : `Request failed with status ${response.status}`;
-    const error = new Error(message);
+    if (response.status === 401) window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+    const message = isRecord(body) ? body.detail || body.error : null;
+    const error = new Error(message || `Request failed with status ${response.status}`);
     error.status = response.status;
     throw error;
   }
-
-  if (!isRecord(body)) {
-    throw new Error('The server returned an invalid response.');
-  }
-
+  if (!isRecord(body)) throw new Error('The server returned an invalid response.');
   return body;
 }
 
 function normalizeAssistantMessage(data) {
-  const reply = typeof data.reply === 'string' && data.reply.trim()
-    ? data.reply
-    : 'The assistant returned no message.';
-  const isDisposal = data.type === 'disposal' && isRecord(data.classification);
-
+  const supportedType = ['table', 'script', 'listing', 'plan'].includes(data.type) ? data.type : null;
+  let resultType = supportedType;
+  let payload = isRecord(data.result) ? data.result : data;
+  if (data.type === 'disposal') {
+    resultType = 'plan';
+    payload = {
+      title: `${data.classification?.display_name || data.classification?.item || 'Stock'} disposal plan`,
+      steps: data.strategy?.action_steps || [
+        `Prioritise ${data.classification?.classification || 'aged'} stock for buyer outreach.`,
+        data.execution?.timeline ? `Execute within ${data.execution.timeline}.` : 'Launch buyer outreach this week.',
+      ],
+    };
+  }
   return {
     role: 'assistant',
-    content: reply,
-    disposal: isDisposal ? {
-      classification: isRecord(data.classification) ? data.classification : null,
-      strategy: isRecord(data.strategy) ? data.strategy : null,
-      execution: isRecord(data.execution) ? data.execution : null,
-      insights: isRecord(data.insights) ? data.insights : null,
-    } : null,
+    content: typeof data.reply === 'string' && data.reply.trim() ? data.reply : 'The assistant returned no message.',
+    resultType, payload,
+    dataUsed: data.data_used || data.sources || (data.type === 'disposal' ? ['inventory_data', 'sales_data', 'sku_strategy'] : []),
+    missingData: data.missing_data || data.missingData || [],
   };
 }
 
-function getChatErrorContent(error) {
-  if (error?.name === 'AbortError') {
-    return '**Error:** The request timed out. Please try again.';
-  }
-  if (error?.status === 503) {
-    return '**Error:** The backend is running, but the database is unavailable right now. Check the PostgreSQL service and database credentials in `server/.env`.';
-  }
-  return `**Error:** ${error?.message || 'Unable to get a response.'}\n\nPlease ensure the backend is running and your API credentials in \`server/.env\` are valid.`;
+function getErrorMessage(error) {
+  if (error?.name === 'AbortError') return 'The analysis timed out after 30 seconds.';
+  if (error?.status === 503) return 'The database is unavailable. Check PostgreSQL and retry.';
+  return error?.message || 'Unable to complete the disposal analysis.';
 }
 
-function ClassificationCard({ data }) {
-  const c = CLASSIFICATION_COLORS[data.classification] || CLASSIFICATION_COLORS.SLOW;
-  return (
-    <div className="disposal-card" style={{ borderColor: c.border, background: c.bg }}>
-      <div className="disposal-card-header">
-        <span className="disposal-card-icon"><AlertTriangle size={16} /></span>
-        <span className="disposal-card-title">Classification</span>
-        <span className="disposal-badge" style={{ background: c.badge }}>{data.classification}</span>
-      </div>
-      <div className="disposal-grid">
-        <div className="disposal-kv"><span>Priority</span><strong>{data.priority_score}/10</strong></div>
-        <div className="disposal-kv"><span>On Hand</span><strong>{data.on_hand_qty}</strong></div>
-        <div className="disposal-kv"><span>Age Bucket</span><strong>{data.age_bucket}</strong></div>
-        <div className="disposal-kv"><span>Last Sale</span><strong>{data.last_sale_date}</strong></div>
-      </div>
-      {data.reasoning && <p className="disposal-note" style={{ color: c.text }}>{data.reasoning}</p>}
-    </div>
-  );
+function exportRows(message) {
+  if (message.resultType === 'table' && Array.isArray(message.payload?.rows)) return message.payload.rows;
+  if (message.resultType === 'plan') return (message.payload?.steps || []).map((step, index) => ({ order: index + 1, action: typeof step === 'string' ? step : step.action || step.task }));
+  return [{ type: message.resultType || 'analysis', content: message.content }];
 }
 
-function StrategyCard({ data }) {
-  const dr = data.discount_range || {};
-  const urgColor = URGENCY_COLORS[data.urgency] || '#6b7280';
-  return (
-    <div className="disposal-card">
-      <div className="disposal-card-header">
-        <span className="disposal-card-icon"><Target size={16} /></span>
-        <span className="disposal-card-title">Strategy</span>
-        <span className="disposal-badge" style={{ background: '#7c3aed' }}>
-          {STRATEGY_ICONS[data.strategy]} {data.strategy}
-        </span>
-      </div>
-      <div className="disposal-grid">
-        <div className="disposal-kv"><span>Discount</span><strong>{dr.min_percent}% – {dr.max_percent}%</strong></div>
-        <div className="disposal-kv"><span>Recovery</span><strong>{data.expected_recovery_percent}%</strong></div>
-        <div className="disposal-kv"><span>Urgency</span><strong style={{ color: urgColor }}>{data.urgency}</strong></div>
-      </div>
-      {data.reasoning && <p className="disposal-note">{data.reasoning}</p>}
-      {data.action_steps?.length > 0 && (
-        <ol className="disposal-steps">
-          {data.action_steps.map((s, i) => <li key={i}>{s}</li>)}
-        </ol>
-      )}
-    </div>
-  );
-}
+const exportColumns = (rows) => Object.keys(rows[0] || { content: '' }).map((key) => ({ header: key.replaceAll('_', ' '), key }));
 
-function ExecutionCard({ data }) {
-  const market = data.marketplace_recommendation || {};
-  const listing = data.listing_content || {};
-  const outreach = data.outreach_message || {};
-  return (
-    <div className="disposal-card">
-      <div className="disposal-card-header">
-        <span className="disposal-card-icon"><Zap size={16} /></span>
-        <span className="disposal-card-title">Execution Plan</span>
-        <span className="disposal-badge" style={{ background: '#0891b2' }}>{market.platform || 'Platform'}</span>
-      </div>
-      <div className="disposal-grid">
-        <div className="disposal-kv"><span>Timeline</span><strong>{data.timeline || '—'}</strong></div>
-        <div className="disposal-kv"><span>Units to Clear</span><strong>{data.estimated_units_to_clear ?? '—'}</strong></div>
-        <div className="disposal-kv"><span>Contact Type</span><strong>{outreach.target_contact_type || '—'}</strong></div>
-      </div>
-      {listing.title && (
-        <div className="disposal-listing">
-          <p className="disposal-listing-title">{listing.title}</p>
-          <p className="disposal-listing-price">{listing.suggested_price}</p>
-          {listing.highlights?.length > 0 && (
-            <ul className="disposal-highlights">{listing.highlights.map((h, i) => <li key={i}>{h}</li>)}</ul>
-          )}
-        </div>
-      )}
-      {outreach.subject && (
-        <div className="disposal-outreach">
-          <p className="disposal-outreach-label">📧 Outreach: {outreach.subject}</p>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function InsightsCard({ data }) {
-  if (!data || (!data.total_logged && !data.aggregated?.length)) return null;
-  return (
-    <div className="disposal-card">
-      <div className="disposal-card-header">
-        <span className="disposal-card-icon"><BarChart2 size={16} /></span>
-        <span className="disposal-card-title">Learning Insights</span>
-        <span className="disposal-badge" style={{ background: '#6b7280' }}>{data.total_logged} logged</span>
-      </div>
-      {data.aggregated?.length > 0 ? (
-        <div className="disposal-insights-table">
-          {data.aggregated.slice(0, 3).map((row, i) => (
-            <div key={i} className="disposal-insight-row">
-              <span>{row.strategy} / {row.marketplace}</span>
-              <span>✅ {row.successes} &nbsp; ❌ {row.failures}</span>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <p className="disposal-note">No past decisions recorded yet for this item.</p>
-      )}
-    </div>
-  );
-}
-
-function DisposalCards({ classification, strategy, execution, insights }) {
-  return (
-    <div className="disposal-cards-wrap">
-      <div className="disposal-cards-label"><TrendingDown size={14} /> Disposal Analysis</div>
-      <div className="disposal-cards-grid">
-        {classification && <ClassificationCard data={classification} />}
-        {strategy && <StrategyCard data={strategy} />}
-        {execution && <ExecutionCard data={execution} />}
-        {insights && <InsightsCard data={insights} />}
-      </div>
-    </div>
-  );
-}
-
-const ChatAgent = () => {
+export default function ChatAgent() {
+  const { divisions, division, restricted, selectDivision, activeDivisionLabel } = useDivision();
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
+  const [composerScope, setComposerScope] = useState('Free text');
+  const [category, setCategory] = useState('All');
+  const [age, setAge] = useState('365+');
   const [loading, setLoading] = useState(false);
-  const [copiedIndex, setCopiedIndex] = useState(null);
-  const [skuHistoryQuery, setSkuHistoryQuery] = useState('');
-  const [historyContext, setHistoryContext] = useState('auto');
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const bottomRef = useRef(null);
+  const [loadingStatus, setLoadingStatus] = useState('Reading stock file…');
+  const [error, setError] = useState('');
+  const [lastRequest, setLastRequest] = useState('');
+  const [railOpen, setRailOpen] = useState(() => window.innerWidth >= 1280);
+  const [historyQuery, setHistoryQuery] = useState('');
+  const [copied, setCopied] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [dashboard, setDashboard] = useState(EMPTY_DASHBOARD);
+  // TODO: Replace local recent runs with server-backed analysis history when available.
+  const [recent, setRecent] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); } catch { return []; }
+  });
   const textareaRef = useRef(null);
+  const bottomRef = useRef(null);
   const abortRef = useRef(null);
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, loading]);
+  const channels = useMemo(() => dashboard.channels.map((item) => ({ ...item, status: channelStatus(item) })), [dashboard.channels]);
+  const kpiItems = useMemo(() => {
+    const values = dashboard.kpis || {};
+    return [
+      { label: 'Aged Stock Value', value: formatAed(values.aged_stock_value), delta: '0%', empty: !values.aged_stock_value, prompt: `Show 365+ day aged stock value and the best enquiry opportunities for ${activeDivisionLabel}.` },
+      { label: 'Enquiries', value: String(values.enquiries || 0), delta: '0%', empty: !values.enquiries, prompt: `Review this week’s enquiries for ${activeDivisionLabel} and recommend the next stock to promote.` },
+      { label: 'Conversions', value: String(values.conversions || 0), delta: '0%', empty: !values.conversions, prompt: `Review this week’s enquiry conversions for ${activeDivisionLabel} and identify how to improve them.` },
+      { label: 'Stock Cleared', value: formatAed(values.stock_cleared), delta: '0%', empty: !values.stock_cleared, prompt: `Show stock cleared this week for ${activeDivisionLabel} and the next disposal targets.` },
+      { label: 'Top Channel', value: values.top_channel || 'No data', delta: '0%', empty: !values.top_channel || values.top_channel === 'No data', prompt: `Compare channel performance for ${activeDivisionLabel} and recommend where to focus.` },
+    ];
+  }, [activeDivisionLabel, dashboard.kpis]);
+  const suggestions = useMemo(() => buildSuggestions(dashboard, activeDivisionLabel), [activeDivisionLabel, dashboard]);
+  const scopedRecent = useMemo(() => activeDivisionLabel === 'All Divisions'
+    ? recent
+    : recent.filter((item) => item.division === activeDivisionLabel), [activeDivisionLabel, recent]);
+  const scopeContext = { subject: input.trim(), scopeLabel: composerScope, category, age, division: activeDivisionLabel };
 
   useEffect(() => () => abortRef.current?.abort(), []);
+  useEffect(() => {
+    let active = true;
+    setDashboard(EMPTY_DASHBOARD);
+    fetchDisposalDashboard(division)
+      .then((data) => { if (active) setDashboard({ ...EMPTY_DASHBOARD, ...data }); })
+      .catch(() => { if (active) setDashboard(EMPTY_DASHBOARD); });
+    return () => { active = false; };
+  }, [division]);
+  useEffect(() => {
+    if (messages.length || loading) bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [messages, loading]);
+  useEffect(() => {
+    const focusComposer = (event) => {
+      const tag = event.target?.tagName?.toLowerCase();
+      if (event.key === '/' && !['input', 'textarea', 'select'].includes(tag)) {
+        event.preventDefault();
+        textareaRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', focusComposer);
+    return () => window.removeEventListener('keydown', focusComposer);
+  }, []);
+  useEffect(() => {
+    if (!loading) return undefined;
+    setLoadingStatus('Reading stock file…');
+    const timer = window.setTimeout(() => setLoadingStatus('Scoring buyers…'), 1100);
+    return () => window.clearTimeout(timer);
+  }, [loading]);
 
-  const autoResize = () => {
-    const ta = textareaRef.current;
-    if (!ta) return;
-    ta.style.height = 'auto';
-    ta.style.height = Math.min(ta.scrollHeight, 160) + 'px';
+  const prefill = (text) => {
+    setInput(text);
+    window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
-  const sendMessage = async (text) => {
-    const query = (text || input).trim();
-    if (!query || loading) return;
+  const saveRecent = (scope) => {
+    const next = [{ id: Date.now(), scope, division: activeDivisionLabel, timestamp: new Date().toLocaleString() }, ...recent].slice(0, 10);
+    setRecent(next);
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
+  };
 
-    const userMsg = { role: 'user', content: query };
-    // Only pass role+content to the API (no UI-only fields)
-    const apiMessages = [...messages.map(m => ({ role: m.role, content: m.content })), userMsg];
-    setMessages(prev => [...prev, userMsg]);
+  const sendMessage = async (override) => {
+    const raw = (override || input).trim();
+    if (!raw || loading) return;
+    const visibleQuery = composerScope === 'Free text' ? raw : `Run disposal analysis for ${composerScope}: ${raw}`;
+    const apiContent = `${visibleQuery}\n\n${guardrailContext({ division: activeDivisionLabel, category, age })}`;
+    const userMessage = { role: 'user', content: visibleQuery, apiContent };
+    const apiMessages = [...messages.filter((item) => !item.isError).map((item) => ({ role: item.role, content: item.apiContent || item.content })), { role: 'user', content: apiContent }];
+    setMessages((current) => [...current, userMessage]);
     setInput('');
-    if (textareaRef.current) textareaRef.current.style.height = 'auto';
+    setError('');
+    setNotice('');
+    setLastRequest(raw);
     setLoading(true);
-
+    saveRecent(`${composerScope}: ${raw}`);
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
     const timeoutId = window.setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS);
-
     try {
-      const data = await postJson('/chat', { messages: apiMessages }, controller.signal);
-      setMessages(prev => [...prev, normalizeAssistantMessage(data)]);
-    } catch (err) {
-      setMessages(prev => [...prev, {
-        role: 'assistant',
-        content: getChatErrorContent(err),
-        isError: true,
-      }]);
+      const data = await postJson('/chat', { messages: apiMessages, division }, controller.signal);
+      setMessages((current) => [...current, normalizeAssistantMessage(data)]);
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
     } finally {
       window.clearTimeout(timeoutId);
-      if (abortRef.current === controller) {
-        abortRef.current = null;
-      }
+      if (abortRef.current === controller) abortRef.current = null;
       setLoading(false);
     }
   };
 
-  const handleKeyDown = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      sendMessage();
-    }
+  const copyMessage = async (message) => {
+    await navigator.clipboard.writeText(message.content);
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1800);
   };
 
-  const handleCopy = async (text, idx) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedIndex(idx);
-      setTimeout(() => setCopiedIndex(null), 2000);
-    } catch (error) {
-      console.error('Error copying response:', error);
-    }
+  const download = (message, format) => {
+    const rows = exportRows(message);
+    const columns = exportColumns(rows);
+    const meta = { agent: 'AI Assistant', agentKey: 'assistant', reportType: 'Disposal Analysis', division: activeDivisionLabel };
+    if (format === 'xlsx') downloadExcelFromRows('disposal-analysis.xlsx', rows, columns, meta);
+    else downloadPdfFromRows('disposal-analysis.pdf', 'Inventory Disposal Analysis', rows, columns, meta);
   };
 
-  const clearChat = () => setMessages([]);
-
-  const triggerHistoryAction = (prompt) => {
-    if (loading) return;
-    sendMessage(prompt);
+  const logEnquiry = () => {
+    // TODO: Replace this local acknowledgement with the enquiry-log API when available.
+    setNotice('Enquiry logged locally. CRM sync is pending.');
   };
 
-  const triggerSkuHistorySearch = () => {
-    const sku = skuHistoryQuery.trim();
-    if (!sku || loading) return;
-
-    const prompt = historyContext === 'auto'
-      ? `SKU History: ${sku}. Show my history and route to the relevant agent based on context.`
-      : `${HISTORY_CONTEXTS.find((c) => c.key === historyContext)?.label || 'Auto'} Agent: Show my history for SKU ${sku}`;
-
-    sendMessage(prompt);
-    setSkuHistoryQuery('');
-  };
-
-  const buildChatExportRows = () => {
-    return messages.map((msg, index) => ({
-      row_number: index + 1,
-      role: msg.role,
-      message: msg.content || '',
-      response_type: msg.disposal ? 'disposal' : 'general',
-    }));
-  };
-
-  const onExportExcel = () => {
-    const rows = buildChatExportRows();
-    if (!rows.length) return;
-    downloadExcelFromRows('ai-inventory-assistant-chat.xlsx', rows, [
-      { header: 'Row', key: 'row_number' },
-      { header: 'Role', key: 'role' },
-      { header: 'Type', key: 'response_type' },
-      { header: 'Message', key: 'message' },
-    ], { agent: 'AI Assistant', agentKey: 'assistant', reportType: 'Assistant Chat Export' });
-  };
-
-  const onExportPdf = () => {
-    const rows = buildChatExportRows();
-    if (!rows.length) return;
-    downloadPdfFromRows('ai-inventory-assistant-chat.pdf', 'AI Inventory Assistant Chat Report', rows, [
-      { header: 'Row', key: 'row_number' },
-      { header: 'Role', key: 'role' },
-      { header: 'Type', key: 'response_type' },
-      { header: 'Message', key: 'message' },
-    ], { agent: 'AI Assistant', agentKey: 'assistant', reportType: 'Assistant Chat Export' });
+  const clearConversation = () => {
+    setMessages([]);
+    setError('');
+    setNotice('');
   };
 
   return (
-    <div className="chat-page">
-      {/* Header */}
-      <div className="chat-header strategy-agent-header">
-        <div className="chat-header-left">
-          <div className="chat-avatar-header">
-            <Bot size={22} />
-          </div>
-          <div>
-            <div className="strategy-page__eyebrow">AI Disposal Workspace</div>
-            <h1 className="chat-title">AI Inventory Assistant</h1>
-            <p className="chat-subtitle">Powered by Claude/OpenAI · Ask anything or run a Disposal Analysis on any item</p>
-          </div>
-        </div>
-        <div className="strategy-agent-header__actions">
-          <span className="strategy-status"><span /> AI Agent Active</span>
-          {messages.length > 0 && (
-            <button className="chat-clear-btn" onClick={clearChat}>
-              <Trash2 size={15} />
-              Clear chat
-            </button>
-          )}
-        </div>
-      </div>
-
-      <ClassificationControls agentName="Assistant" processingLabel="Analyzing inventory context" />
-
-      <div className="chat-quick-actions-bar">
-        <div className="chat-quick-actions-row">
-          <button className="chat-history-btn chat-history-btn--primary" onClick={() => setHistoryOpen(true)} disabled={loading}>History</button>
-          {messages.length > 0 && (
-            <>
-              <button className="chat-history-btn" onClick={onExportExcel} disabled={loading}>Export Excel</button>
-              <button className="chat-history-btn" onClick={onExportPdf} disabled={loading}>Export PDF</button>
-            </>
-          )}
-        </div>
-        <div className="chat-sku-history-wrap">
-          <span className="chat-sku-history-label">Search history</span>
-          <select
-            className="chat-history-context"
-            value={historyContext}
-            onChange={(e) => setHistoryContext(e.target.value)}
-            disabled={loading}
-          >
-            {HISTORY_CONTEXTS.map((c) => (
-              <option key={c.key} value={c.key}>{c.label}</option>
+    <div className={`chat-page ${railOpen ? 'chat-page--rail-open' : ''}`}>
+      <header className="chat-header">
+        <div className="chat-header-left"><div className="chat-avatar-header"><Bot size={22} /></div><div><span className="chat-eyebrow">Inventory Disposal Agent</span><h1>AI Inventory Assistant</h1><p>Stock synced {dashboard.freshness.stock} · Sales data to {dashboard.freshness.sales}</p></div></div>
+        <div className="chat-header-actions"><span className="agent-active"><i /> AI Agent Active</span><RailToggle open={railOpen} onClick={() => setRailOpen((current) => !current)} />{messages.length > 0 && <button type="button" className="clear-chat" onClick={clearConversation}><Trash2 size={16} /> Clear</button>}</div>
+      </header>
+      <KpiStrip items={kpiItems} onSelect={prefill} />
+      <ScopeBar division={division} divisions={divisions} restricted={restricted} onDivisionChange={selectDivision} category={category} onCategoryChange={setCategory} age={age} onAgeChange={setAge} />
+      <GuardrailBar />
+      <div className="assistant-layout">
+        <main className="assistant-main">
+          <div className="assistant-results">
+            {messages.length === 0 && !loading && !error && <EmptyState suggestions={suggestions} onSelect={prefill} />}
+            {messages.map((message, index) => message.role === 'user' ? (
+              <div className="user-request" key={`${message.content}-${index}`}><span>You</span><p>{message.content}</p></div>
+            ) : (
+              <ResultCard key={`${message.content}-${index}`} message={message} onCopy={() => copyMessage(message)} onExportXlsx={() => download(message, 'xlsx')} onExportPdf={() => download(message, 'pdf')} onLogEnquiry={logEnquiry} onRegenerate={() => sendMessage(lastRequest)} />
             ))}
-          </select>
-          <input
-            className="chat-sku-history-input"
-            type="text"
-            placeholder="Enter SKU or item code"
-            value={skuHistoryQuery}
-            onChange={(e) => setSkuHistoryQuery(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && triggerSkuHistorySearch()}
-            disabled={loading}
-          />
-          <button
-            className="chat-history-search-btn"
-            onClick={triggerSkuHistorySearch}
-            disabled={loading || !skuHistoryQuery.trim()}
-          >
-            Search History
-          </button>
-        </div>
-      </div>
-
-      {historyOpen && (
-        <>
-          <button className="history-drawer-backdrop" aria-label="Close history" onClick={() => setHistoryOpen(false)} />
-          <aside className="history-drawer" aria-label="Agent history">
-            <div className="history-drawer__header">
-              <div><span className="strategy-page__eyebrow">Activity</span><h2>History</h2><p>Open a saved view or search by SKU.</p></div>
-              <button className="history-drawer__close" onClick={() => setHistoryOpen(false)}>Close</button>
-            </div>
-            <div className="history-drawer__actions">
-              {HISTORY_ACTIONS.map((action) => <button key={action.key} onClick={() => { triggerHistoryAction(action.prompt); setHistoryOpen(false); }} disabled={loading}>{action.label}</button>)}
-            </div>
-            <div className="history-drawer__search">
-              <label htmlFor="drawer-history-context">Agent context</label>
-              <select id="drawer-history-context" className="chat-history-context" value={historyContext} onChange={(e) => setHistoryContext(e.target.value)} disabled={loading}>
-                {HISTORY_CONTEXTS.map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
-              </select>
-              <input className="chat-sku-history-input" type="text" placeholder="SKU or item code" value={skuHistoryQuery} onChange={(e) => setSkuHistoryQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && triggerSkuHistorySearch()} disabled={loading} />
-              <button className="chat-history-search-btn" onClick={() => { triggerSkuHistorySearch(); setHistoryOpen(false); }} disabled={loading || !skuHistoryQuery.trim()}>Search History</button>
-            </div>
-          </aside>
-        </>
-      )}
-
-      {/* Messages area */}
-      <div className="chat-body">
-        {messages.length === 0 ? (
-          <div className="chat-welcome">
-            <div className="chat-welcome-icon">
-              <Sparkles size={36} />
-            </div>
-            <h2>How can I help you today?</h2>
-            <p>Ask about inventory, customers, suppliers or sales data — or request a full <strong>disposal analysis</strong> for any slow-moving item.</p>
-            <div className="chat-suggestions">
-              {SUGGESTIONS.slice(0, 4).map((s, index) => (
-                <button key={s} className="suggestion-card" onClick={() => sendMessage(s)}>
-                  <span className="suggestion-card__index">0{index + 1}</span>
-                  <span>{s}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          <div className="chat-messages">
-            {messages.map((msg, idx) => (
-              <div key={idx} className={`chat-message ${msg.role === 'user' ? 'user' : 'assistant'}`}>
-                <div className="message-avatar">
-                  {msg.role === 'user' ? <User size={16} /> : <Bot size={16} />}
-                </div>
-                <div className="message-thread">
-                  <div className={`message-bubble ${msg.isError ? 'error' : ''}`}>
-                    {msg.role === 'assistant' ? (
-                      <ReactMarkdown
-                        components={{
-                          table: ({ ...props }) => (
-                            <div className="md-table-wrap"><table {...props} /></div>
-                          ),
-                        }}
-                      >
-                        {msg.content}
-                      </ReactMarkdown>
-                    ) : (
-                      <p>{msg.content}</p>
-                    )}
-                    {msg.role === 'assistant' && !msg.isError && (
-                      <button
-                        className="copy-btn"
-                        onClick={() => handleCopy(msg.content, idx)}
-                        title="Copy response"
-                      >
-                        {copiedIndex === idx ? <Check size={13} /> : <Copy size={13} />}
-                      </button>
-                    )}
-                  </div>
-                  {/* Structured disposal cards below the reply bubble */}
-                  {msg.disposal && (
-                    <DisposalCards
-                      classification={msg.disposal.classification}
-                      strategy={msg.disposal.strategy}
-                      execution={msg.disposal.execution}
-                      insights={msg.disposal.insights}
-                    />
-                  )}
-                </div>
-              </div>
-            ))}
-
-            {loading && (
-              <div className="chat-message assistant">
-                <div className="message-avatar"><Bot size={16} /></div>
-                <div className="message-bubble typing-bubble">
-                  <span className="dot" /><span className="dot" /><span className="dot" />
-                </div>
-              </div>
-            )}
+            {loading && <LoadingCards status={loadingStatus} />}
+            {error && <ErrorCard message={error} onRetry={() => sendMessage(lastRequest)} />}
+            {notice && <p className="assistant-notice" role="status">{notice}</p>}
             <div ref={bottomRef} />
           </div>
-        )}
+          <div className="assistant-composer-dock">
+            <QuickActions context={scopeContext} onSelect={prefill} />
+            <Composer value={input} onChange={setInput} onSubmit={() => sendMessage()} loading={loading} scope={composerScope} onScopeChange={setComposerScope} textareaRef={textareaRef} />
+            <p className="composer-help">Enter sends · Shift+Enter adds a line · / focuses this composer</p>
+          </div>
+        </main>
+        <RightRail open={railOpen} onClose={() => setRailOpen(false)} recent={scopedRecent} channels={channels} query={historyQuery} onQueryChange={setHistoryQuery} onReopen={(item) => prefill(item.scope.replace(/^[^:]+:\s*/, ''))} />
       </div>
-
-      {/* Input area */}
-      <div className="chat-footer">
-        <div className="chat-input-wrap">
-          <textarea
-            ref={textareaRef}
-            className="chat-input"
-            placeholder="Ask about inventory, or: 'Classify item ABC-123 for disposal' (Enter to send)"
-            value={input}
-            onChange={(e) => { setInput(e.target.value); autoResize(); }}
-            onKeyDown={handleKeyDown}
-            rows={1}
-            disabled={loading}
-          />
-          <button
-            className="chat-send-btn"
-            onClick={() => sendMessage()}
-            disabled={!input.trim() || loading}
-          >
-            <Send size={18} />
-          </button>
-        </div>
-        <p className="chat-disclaimer">AI may make mistakes. Always verify critical data directly in the database.</p>
-      </div>
+      <CopyStatus visible={copied} />
     </div>
   );
-};
-
-export default ChatAgent;
+}

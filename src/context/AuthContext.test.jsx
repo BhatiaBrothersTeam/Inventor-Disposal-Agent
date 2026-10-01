@@ -10,10 +10,11 @@ vi.mock('../services/api', async () => {
     ...actual,
     loginUser: vi.fn(),
     fetchCurrentUser: vi.fn(),
+    logoutUser: vi.fn(),
   };
 });
 
-import { loginUser, fetchCurrentUser } from '../services/api';
+import { loginUser, fetchCurrentUser, logoutUser } from '../services/api';
 
 function Probe() {
   const { user, isAuthenticated, login, logout } = useAuth();
@@ -31,10 +32,12 @@ describe('AuthProvider', () => {
   beforeEach(() => {
     localStorage.clear();
     vi.clearAllMocks();
+    fetchCurrentUser.mockResolvedValue(null);
+    logoutUser.mockResolvedValue({ success: true });
   });
 
-  it('logs in, persists the session, and logs out on demand', async () => {
-    loginUser.mockResolvedValue({ access_token: 'tok-1', user: { email: 'a@example.com' } });
+  it('logs in without storing a token and logs out on demand', async () => {
+    loginUser.mockResolvedValue({ user: { email: 'a@example.com' } });
     const user = userEvent.setup();
 
     render(
@@ -50,14 +53,15 @@ describe('AuthProvider', () => {
       expect(screen.getByTestId('status')).toHaveTextContent('in');
       expect(screen.getByTestId('email')).toHaveTextContent('a@example.com');
     });
-    expect(localStorage.getItem('inventory.auth.token')).toBe('tok-1');
+    expect(localStorage.getItem('inventory.auth.token')).toBeNull();
 
     await user.click(screen.getByText('logout'));
     await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('out'));
     expect(localStorage.getItem('inventory.auth.token')).toBeNull();
+    expect(logoutUser).toHaveBeenCalledOnce();
   });
 
-  it('restores a session from localStorage and validates it against the API', async () => {
+  it('restores a session from the cookie and clears legacy stored credentials', async () => {
     localStorage.setItem('inventory.auth.token', 'stored-token');
     localStorage.setItem('inventory.auth.user', JSON.stringify({ email: 'stored@example.com' }));
     fetchCurrentUser.mockResolvedValue({ user: { email: 'stored@example.com' } });
@@ -69,11 +73,12 @@ describe('AuthProvider', () => {
     );
 
     await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('in'));
-    expect(fetchCurrentUser).toHaveBeenCalledWith('stored-token');
+    expect(fetchCurrentUser).toHaveBeenCalledWith();
+    expect(localStorage.getItem('inventory.auth.token')).toBeNull();
   });
 
   it('logs the user out when an AUTH_EXPIRED_EVENT fires (401 from any API call)', async () => {
-    loginUser.mockResolvedValue({ access_token: 'tok-2', user: { email: 'a@example.com' } });
+    loginUser.mockResolvedValue({ user: { email: 'a@example.com' } });
     const user = userEvent.setup();
 
     render(

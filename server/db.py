@@ -151,7 +151,7 @@ def _normalize_llm_model(model: str) -> str:
 
 
 def get_llm_model() -> str:
-    model = _normalize_llm_model(os.getenv("LLM_MODEL", "anthropic/claude-3-5-sonnet-20241022"))
+    model = _normalize_llm_model(os.getenv("LLM_MODEL", ""))
     if not model:
         raise RuntimeError("LLM_MODEL must be set in server/.env")
     return model
@@ -169,7 +169,10 @@ class _CompletionsProxy:
     def create(self, **kwargs):
         model = kwargs.pop("model", None) or get_llm_model()
         _validate_llm_credentials(model)
-        return completion(model=model, **kwargs)
+        try:
+            return completion(model=model, **kwargs)
+        except Exception as exc:
+            raise RuntimeError("LLM model call failed. Check LLM_MODEL and provider availability.") from exc
 
 
 class _ChatProxy:
